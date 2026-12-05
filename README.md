@@ -33,3 +33,7 @@ Windows 系统 OCR 需要安装支持中文 OCR 的系统语言组件。Ollama �
 结构化日志默认记录任务和识别耗时。截图、OCR 文字和预览默认关闭。排查问题时可以在 `rules/core/01_logging.json` 中临时调整 `logging.save_screens`、`logging.ocr_lines` 和 `logging.ocr_preview`。
 
 安装 `requirements-dev.txt` 后运行 `python -m pytest -q`。自动化用例使用临时目录与模拟设备，可以在手机运行任务时执行。
+
+## AI 工具接力
+
+Cursor、Codex 和 OpenCode 都打开 CoinFlow 仓库根目录，使用 [AGENTS.md](AGENTS.md) 的项目规则。新会话先读取 [HANDOFF.md](HANDOFF.md)，检查 `git status --short --branch` 和 `git log -5 --oneline`。同一任务沿用原分支，切换工具前记下当前提交、验证结果和下一步。
