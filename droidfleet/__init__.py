@@ -16,13 +16,11 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from droidfleet.rules import RuleError, Rules, load_rules
 
-_LAZY = {"RuleError", "Rules", "load_rules"}
-
-__all__ = sorted(_LAZY)
+__all__ = ("RuleError", "Rules", "load_rules")
 
 
 def __getattr__(name: str) -> Any:
-    if name in _LAZY:
+    if name in __all__:
         from droidfleet import rules as _rules
 
         return getattr(_rules, name)

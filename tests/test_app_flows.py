@@ -1,0 +1,1213 @@
+import io
+import subprocess
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image, ImageDraw
+
+from droidfleet import device, log, ocr, progress
+from droidfleet.apps import douyin, kuaishou, soda_music as soda, toutiao
+
+
+def png_frame(width=100, height=200):
+    buffer = io.BytesIO()
+    Image.new('RGB', (width, height), 'white').save(buffer, format='PNG')
+    return buffer.getvalue()
+
+
+@pytest.fixture(autouse=True)
+def use_temporary_log(monkeypatch, tmp_path):
+    monkeypatch.setenv('DROIDFLEET_LOG_FILE', str(tmp_path / 'run.jsonl'))
+    monkeypatch.setattr(log, '_CURRENT', None)
+    yield
+    log.close()
+
+
+@pytest.fixture
+def recorded_countdowns(monkeypatch):
+    seconds = []
+
+    @contextmanager
+    def countdown(*args):
+        yield seconds.append
+
+    monkeypatch.setattr(progress, 'ad_countdown', countdown)
+    return seconds
+
+
+def toutiao_page(*labels, png=b''):
+    return ocr.Screen(png, 1080, 2400, [ocr.Line(text, x, y, .14, .018) for text, x, y in labels])
+
+
+def test_toutiao_closes_shortcut_popup_without_clicking_the_add_button(monkeypatch):
+    board = toutiao_page(('做任务领金币', .50, .06), ('添加赚钱助手到桌面', .25, .42), ('去添加', .83, .43))
+    popup = toutiao_page(('添加赚钱助手到桌面领1350金币', .50, .35), ('立即添加', .50, .59), ('×', .50, .73))
+    app = toutiao.Toutiao(SimpleNamespace(), toutiao.TASKS['ad'])
+    frames = iter((popup, board))
+    actions = []
+    monkeypatch.setattr(app, '_capture', lambda: next(frames))
+    monkeypatch.setattr(app, '_tap', lambda page, locate: actions.append(locate(page).text))
+    assert app.read() is board
+    assert actions == ['×']
+    assert toutiao._shortcut_popup(board) is None
+
+
+def test_toutiao_uses_verified_visual_cross_when_ocr_misses_it():
+    png = io.BytesIO()
+    image = Image.new('RGB', (1080, 2400), '#202020')
+    strokes = ImageDraw.Draw(image)
+    strokes.line((524, 1748, 556, 1780), fill='white', width=4)
+    strokes.line((524, 1780, 556, 1748), fill='white', width=4)
+    image.save(png, format='PNG')
+    page = toutiao_page(('恭号犭犬得惊喜奖励', .50, .332), ('限时福利', .50, .463),
+                        ('看视频再领18金币', .50, .604), png=png.getvalue())
+    cross = toutiao._popup_close(page)
+    assert cross.text == '关闭弹窗'
+    assert .72 < cross.y < .75
+
+
+@pytest.mark.parametrize('key, controls', [('chest', ['开宝箱得金币', '看视频再领18金币']), ('ad', ['领福利'])])
+def test_toutiao_both_tasks_watch_the_countdown_and_confirm_settlement(monkeypatch, recorded_countdowns, key, controls):
+    board = ('做任务领金币', .50, .06)
+    start = toutiao_page(board, ('开宝箱得金币', .85, .85), ('看广告赚钱010金币', .26, .70), ('领福利', .83, .71))
+    chest = toutiao_page(('恭喜获得宝箱奖励', .50, .33), ('看视频再领18金币', .50, .61))
+    timer_1 = toutiao_page(('10秒后可领取奖励', .81, .065))
+    timer_2 = toutiao_page(('3秒后可领取奖励', .81, .065))
+    success = toutiao_page(('领取成功×', .765, .039), png=b'frame')
+    cropped = toutiao_page(('领取成功×', .848, .050))
+    end = toutiao_page(board, ('金币458', .15, .19))
+    captured = iter((chest, timer_1, timer_2, success, end) if key == 'chest' else (timer_1, timer_2, success, end))
+    app = toutiao.Toutiao(SimpleNamespace(), toutiao.TASKS[key])
+    actions = []
+    monkeypatch.setattr(app, 'read', lambda: next(captured))
+    monkeypatch.setattr(app, 'say', lambda *args, **kwargs: None)
+
+    def tap(page, locate):
+        target = locate(page)
+        if page is success:
+            assert target.x > .90 and target.y == .050
+            assert locate(toutiao_page(('领取成功×', .76, .04), png=b'frame')) == target
+        actions.append(target.text)
+
+    monkeypatch.setattr(app, '_tap', tap)
+    monkeypatch.setattr(ocr, 'read_crop', lambda page, bounds: cropped.lines if page.png else [])
+    monkeypatch.setattr(toutiao, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    assert app.run(key, start) == (end, 'complete')
+    assert actions == [*controls, '关闭广告']
+    assert recorded_countdowns == [10, 3]
+    assert toutiao._coins(end) == 458
+
+
+@pytest.mark.parametrize('receipt_persists', [False, True])
+def test_toutiao_finishes_settlement_when_close_location_is_unstable(monkeypatch, recorded_countdowns, receipt_persists):
+    receipt = toutiao_page(png=b'frame')
+    cropped = toutiao_page(('领取成功×', .85, .05))
+    timer = toutiao_page(('3秒后可领取奖励', .81, .065))
+    board = toutiao_page(('做任务领金币', .50, .06), ('金币458', .15, .19))
+    frames = iter((receipt, timer, receipt, board) if receipt_persists else (receipt, board))
+    actions = []
+    phone = SimpleNamespace(foreground=lambda: toutiao.PACKAGE + '/Ad', key=actions.append)
+    app = toutiao.Toutiao(phone, toutiao.TASKS['chest'])
+    monkeypatch.setattr(app, 'read', frames.__next__)
+    monkeypatch.setattr(app, 'say', lambda *args, **kwargs: None)
+    monkeypatch.setattr(ocr, 'read_crop', lambda page, bounds: cropped.lines if page is receipt else [])
+    monkeypatch.setattr(toutiao, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    monkeypatch.setattr(toutiao, 'confirm_stable', lambda *args, **kwargs: None)
+    assert app.watch_ad() is board
+    assert actions == (['KEYCODE_BACK'] if receipt_persists else [])
+    assert recorded_countdowns == ([3] if receipt_persists else [])
+
+
+def test_toutiao_can_locate_a_separate_close_glyph_only_after_the_countdown():
+    text = ocr.Line('领取成功', .81, .05, .11, .012)
+    cross = ocr.Line('×', .91, .05, .021, .010)
+    page = ocr.Screen(b'', 1080, 2400, [text, cross])
+    assert toutiao._ad_close(page) == ocr.Line('关闭广告', cross.x, cross.y, cross.w, cross.h)
+    timer = ocr.Line('3秒后可领取奖励', .77, .05, .18, .012)
+    assert toutiao._ad_close(ocr.Screen(b'', 1080, 2400, [timer, cross])) is None
+
+
+def test_toutiao_ad_row_does_not_use_another_rows_claim_button(monkeypatch):
+    page = toutiao_page(('做任务领金币', .50, .06), ('看广告赚钱010金币', .26, .71), ('06：22', .83, .72),
+                        ('领福利', .83, .51), ('添加赚钱助手到桌面', .24, .49))
+    app = toutiao.Toutiao(SimpleNamespace(), toutiao.TASKS['ad'])
+    monkeypatch.setattr(app, 'say', lambda *args, **kwargs: None)
+    monkeypatch.setattr(app, '_scroll', lambda *args, **kwargs: pytest.fail('task cooldown was ignored'))
+    assert app.ad_entry(page) is None
+
+
+def test_toutiao_recognizes_floating_chest_near_bottom_and_crops_on_missed_text(monkeypatch):
+    header = ('做任务领金币', .503, .058)
+    ready = toutiao_page(header, ('去添加', .834, .797), ('开宝箱得金币', .851, .9044))
+    assert toutiao._chest_entry(ready).text == '开宝箱得金币'
+    missed = toutiao_page(header, ('去添加', .834, .797), png=b'frame')
+
+    def read_crop(page, bounds):
+        assert page is missed and bounds[1] < .9044 * page.height < bounds[3]
+        return [ocr.Line('开宝箱得金市', .851, .9044, .174, .014)]
+
+    monkeypatch.setattr(ocr, 'read_crop', read_crop)
+    assert toutiao._chest_entry(missed).text == '开宝箱得金市'
+
+
+def test_toutiao_handles_cooldown_at_floating_chest_position_without_tapping(monkeypatch):
+    page = toutiao_page(('做任务领金币', .503, .058), ('1分50秒', .85, .9044), ('开宝箱得金币', .85, .71))
+    app = toutiao.Toutiao(SimpleNamespace(), toutiao.TASKS['chest'])
+    monkeypatch.setattr(app, '_tap', lambda *args: pytest.fail('cooling chest was tapped'))
+    assert app.run('chest', page) == (page, 'skipped')
+
+
+def test_toutiao_waits_for_delayed_coin_balance_after_success(monkeypatch):
+    board = ('做任务领金币', .50, .06)
+    old = toutiao_page(board, ('金币510', .15, .19))
+    updated = toutiao_page(board, ('金币528', .15, .19))
+    app = toutiao.Toutiao(SimpleNamespace(), toutiao.TASKS['chest'])
+    monkeypatch.setattr(app, 'read', iter((old, updated, updated, updated)).__next__)
+    monkeypatch.setattr(toutiao, 'time', SimpleNamespace(sleep=lambda _: None))
+    assert app.settled_coins(old, 'complete') == 528
+
+
+def test_toutiao_uses_desktop_icon_only_when_app_is_not_open(monkeypatch):
+    launcher = 'example.launcher'
+    states = iter(('other.app/Activity', launcher + '/Home', toutiao.PACKAGE + '/Main'))
+    actions = []
+    phone = SimpleNamespace(foreground=lambda: next(states), key=actions.append,
+                            run=lambda *args, **kwargs: b'package:app.apk' if 'path' in args else b'example.launcher/.Home',
+                            open_app=lambda pkg: pytest.fail('launcher icon should have been used'))
+    app = toutiao.Toutiao(phone, toutiao.TASKS['chest'])
+    desktop = toutiao_page(('今日头条', .50, .62))
+    monkeypatch.setattr(app, '_capture', lambda package: desktop)
+    monkeypatch.setattr(app, '_tap', lambda page, locate, *, package: actions.append((package, locate(page).text)))
+    monkeypatch.setattr(toutiao, 'time', SimpleNamespace(sleep=lambda _: None))
+    app.open()
+    assert actions == ['KEYCODE_HOME', (launcher, '今日头条')]
+    phone.foreground = lambda: toutiao.PACKAGE + '/Main'
+    actions.clear()
+    app.open()
+    assert not actions
+
+
+@pytest.mark.parametrize('amount', [67, 99, 100, 185])
+def test_soda_recognizes_amount_from_active_offer(amount):
+    line = ocr.Line
+    screen = ocr.Screen(b'', 100, 200, [line('再看1个视频', .5, .36, .20, .04),
+                        line(f'{amount}金币', .5, .43, .20, .04),
+                        line('继续观看', .50, .52, .15, .04), line('坚持退出', .50, .61, .15, .04)])
+    offer = soda._ad_offer(screen)
+    assert offer is not None and offer.coins == amount
+    assert offer.resume.text == '继续观看' and offer.exit.text == '坚持退出'
+
+
+@pytest.mark.parametrize(('amount', 'full_hint', 'action'), [(50, True, '坚持退出'), (100, False, '领取奖励')])
+def test_soda_watch_recovers_ad_offer_when_full_screen_ocr_misses_controls(monkeypatch, amount, full_hint, action):
+    closed_ad = toutiao_page(('广告', .1, .05), ('继续观看 ×', .85, .05))
+    labels = [('看一个视频额外获得', .472, .385), (str(amount), .442, .446), ('领取励', .512, .527)]
+    missed = toutiao_page(*(labels if full_hint else []), ('点击购买', .50, .95), png=b'ad')
+    correct = toutiao_page(('再看一个视频额外获得', .50, .384), (f'+{amount}金币', .50, .442),
+                           ('领取奖励', .50, .528), ('坚持退出', .499, .593))
+    receipt = toutiao_page(('恭喜累计获得奖励', .50, .4), ('开心收下', .50, .58))
+    frames = iter((missed, receipt))
+    actions = []
+    app = SimpleNamespace(adb=object(), capture_in_app=frames.__next__,
+                          tap_line=lambda line, page: actions.append((line.text, page)))
+
+    def crop(screen, bounds):
+        assert screen is missed
+        left, top, right, bottom = bounds
+        assert all(left < line.x * screen.width < right and top < line.y * screen.height < bottom
+                   for line in correct.lines)
+        return correct.lines
+
+    monkeypatch.setattr(ocr, 'read_crop', crop)
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    assert soda._ad_session_screen(missed) is full_hint
+    assert soda._wait_for_coin_ad(app, closed_ad, feed=False, budget=150, awaiting_new=False,
+                                 observe_time=lambda _: None, return_to_watch=True,
+                                 return_to_reward=True) is (amount < 100)
+    assert actions == [('×', closed_ad), (action, missed)]
+
+
+def test_soda_keeps_unconfirmed_offer_on_screen_when_crop_cannot_read_exit(monkeypatch):
+    missed = toutiao_page(('看一个视频额外获得', .47, .385), ('50', .44, .446), png=b'ad')
+    incomplete = toutiao_page(('再看一个视频额外获得', .50, .384), ('+50金币', .50, .442),
+                              ('领取奖励', .50, .528))
+    app = SimpleNamespace(adb=object(), capture_in_app=lambda: missed,
+                          tap_line=lambda *_: pytest.fail('未确认对应按钮时点击了弹窗'))
+    now = 0.0
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(ocr, 'read_crop', lambda *_: incomplete.lines)
+    with pytest.raises(soda.UnconfirmedAd, match='续看金币或对应按钮未能核实'):
+        soda._wait_for_coin_ad(app, missed, feed=False, budget=150, awaiting_new=False,
+                              observe_time=lambda _: None, return_to_watch=True)
+    assert now < 10
+
+
+@pytest.mark.parametrize('subtitle, count, done', [
+    ('可获得72金币', None, False),
+    ('已完成14/15次', 14, False),
+    ('已完成15/15次', 15, True),
+    ('逛街购好物，明日再领海量金币', None, True),
+])
+def test_soda_task_list_availability_uses_status_not_listed_coins(subtitle, count, done):
+    anchor = ocr.Line('逛街赚金币', .30, .40, .16, .025)
+    control = ocr.Line('去逛街', .82, .42, .08, .025)
+    screen = ocr.Screen(b'', 100, 200, [anchor, ocr.Line(subtitle, .32, .435, .30, .02), control])
+    state = soda._full_auto_availability(soda.FortuneRow(screen, anchor, None, control), 'shop')
+    assert state.daily_done is done
+    assert state.shop_count == count
+    if not done:
+        assert state.button is control
+
+
+@pytest.mark.parametrize('amount, expected', [(99, '坚持退出'), (100, '领取奖励')])
+def test_douyin_ad_state_machine_obeys_threshold_and_confirms_return(monkeypatch, recorded_countdowns,
+                                                                  amount, expected):
+    def screen(*labels):
+        result = object.__new__(douyin.Screen)
+        result.width, result.height, result.png = 100, 200, b''
+        result.lines = [douyin.ScreenText(text, (x - .05, y - .01, .10, .02)) for text, x, y in labels]
+        return result
+
+    start = screen(('12秒后可领奖励', .82, .07))
+    finished = screen(('领取成功', .84, .07))
+    offer = screen(('再看一个视频额外获得', .50, .35), (f'{amount}金币', .50, .46),
+                   ('领取奖励', .50, .55), ('坚持退出', .50, .64))
+    settled = screen(('恭喜累计获得奖励', .50, .42))
+    board = screen(('赚钱任务', .50, .06))
+    frames = iter([finished, offer, settled])
+    clicks = []
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda t: None))
+    monkeypatch.setattr(douyin.task_log, 'write', lambda *args, **kwargs: None)
+    monkeypatch.setattr(douyin, 'tap_text', lambda button, page: clicks.append(button.text))
+    monkeypatch.setattr(douyin, 'capture', lambda: next(frames))
+    monkeypatch.setattr(douyin, '_receive_accumulated_reward', lambda screen: board)
+    monkeypatch.setattr(douyin, '_task_list_open', lambda page: page is board)
+    assert douyin._watch_ad_rewards(start) is board
+    assert clicks == ['领取成功', expected]
+    assert recorded_countdowns == [12]
+
+
+def douyin_shopping_frame(*labels):
+    screen = object.__new__(douyin.Screen)
+    screen.width, screen.height, screen.png = 1080, 2400, b''
+    screen.lines = [douyin.ScreenText(text, (x - .045, y - .01, .09, .02)) for text, x, y in labels]
+    return screen
+
+
+def test_douyin_shopping_keeps_swiping_when_an_ad_mentions_sign_in(monkeypatch, recorded_countdowns):
+    card = ('豆包工作多方模型0.1折，每日签到领200', .48, .613)
+    paused = douyin_shopping_frame(card, ('登录使用', .50, .728), ('71秒', .865, .768))
+    running = douyin_shopping_frame(card, ('62秒', .865, .768))
+    receipt = douyin_shopping_frame(('恭喜累计获得奖励', .50, .42), ('开心收下', .50, .68))
+    board = douyin_shopping_frame(('赚钱任务', .50, .06), ('金币收益9755', .19, .12))
+    swipes, claims = [], []
+    clock = [0.0]
+
+    def capture():
+        if not swipes:
+            return paused
+        return running if len(swipes) == 1 else receipt
+
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: clock[0],
+                                                      sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+    monkeypatch.setattr(douyin, 'capture', capture)
+    monkeypatch.setattr(douyin, 'swipe', lambda screen, **kwargs: swipes.append(screen))
+    monkeypatch.setattr(douyin, 'tap_text', lambda *_: pytest.fail('逛街广告文案或登录按钮被点击'))
+    monkeypatch.setattr(douyin, '_receive_accumulated_reward', lambda page: claims.append(page) or board)
+    assert paused.popup_suspected() and not paused.shopping_popup_suspected()
+    assert douyin._settle_shopping_visit(paused, before=None, balance=9725) is board
+    assert swipes == [paused, running] and claims == [receipt]
+    assert 71 in recorded_countdowns and 62 in recorded_countdowns
+
+
+@pytest.mark.parametrize('popup', [False, True])
+def test_douyin_shopping_limits_wait_for_a_frozen_timer(monkeypatch, recorded_countdowns, popup):
+    labels = [('71秒', .865, .768)]
+    if popup:
+        labels += [('签到领200金币', .50, .35), ('稍后再说', .50, .73)]
+    screen = douyin_shopping_frame(*labels)
+    swipes = []
+    clock = [0.0]
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: clock[0],
+                                                      sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+    monkeypatch.setattr(douyin, 'capture', lambda: screen)
+    monkeypatch.setattr(douyin, 'swipe', lambda page, *, down, **kwargs: swipes.append(down))
+    monkeypatch.setattr(douyin, 'tap_text', lambda *_: pytest.fail('倒计时未结束时点击了页面'))
+    reason = '页面仍有弹窗' if popup else '滑动后仍未恢复'
+    with pytest.raises(douyin.UnresolvedScreen, match=f'倒计时停在 71 秒，{reason}'):
+        douyin._settle_shopping_visit(screen, before=None, balance=9725)
+    assert clock[0] < 31
+    assert swipes == [] if popup else set(swipes) == {True, False}
+
+
+@pytest.mark.parametrize('persistent_error', [False, True])
+def test_douyin_shopping_rechecks_an_interruption_at_settlement(monkeypatch, recorded_countdowns, persistent_error):
+    pending = douyin_shopping_frame(('0秒', .865, .768), ('网络错误', .50, .47))
+    interruption = douyin_shopping_frame(('网络错误', .50, .47))
+    interruption.shopping_badge_text = lambda: None
+    receipt = douyin_shopping_frame(('恭喜累计获得奖励', .50, .42), ('开心收下', .50, .68))
+    board = douyin_shopping_frame(('赚钱任务', .50, .06))
+    frames = iter((interruption, interruption if persistent_error else receipt))
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    monkeypatch.setattr(douyin, 'capture', frames.__next__)
+    monkeypatch.setattr(douyin, '_receive_accumulated_reward', lambda page: board)
+    monkeypatch.setattr(douyin, 'swipe', lambda *_args, **_kwargs: pytest.fail('计时归零后仍然滑动'))
+    if persistent_error:
+        with pytest.raises(douyin.UnresolvedScreen, match='连续两次确认逛街页面提示任务中断'):
+            douyin._settle_shopping_visit(pending, before=None, balance=9725)
+    else:
+        assert douyin._settle_shopping_visit(pending, before=None, balance=9725) is board
+    assert recorded_countdowns == [0]
+
+
+def test_douyin_shopping_opens_zero_badge_and_confirms_completed_panel(monkeypatch, recorded_countdowns):
+    pending = douyin_shopping_frame(('0秒', .865, .768), ('查看详情', .50, .728))
+    panel = douyin_shopping_frame(('任务面板', .50, .52), ('逛街得奖励', .18, .60), ('已完成', .83, .62))
+    board = douyin_shopping_frame(('赚钱任务', .50, .06), ('金币收益9725', .19, .12))
+    swipes, taps, keys = [], [], []
+    clock = [0.0]
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: clock[0],
+                                                      sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+    monkeypatch.setattr(douyin, 'capture', lambda: panel if taps else pending)
+    monkeypatch.setattr(douyin, 'swipe', lambda *_args, **_kwargs: swipes.append(True))
+    monkeypatch.setattr(douyin, 'tap_text', lambda control, page: taps.append((control.text, page)))
+    monkeypatch.setattr(douyin, 'input_cmd', lambda *args: keys.append(args))
+    monkeypatch.setattr(douyin, 'reach_task_page', lambda **_kwargs: board)
+    assert douyin._settle_shopping_visit(pending, before=None, balance=9725) is board
+    assert taps == [('0秒', pending)] and not swipes
+    assert keys == [('keyevent', 'KEYCODE_BACK')]
+    assert set(recorded_countdowns) == {0}
+
+
+@pytest.mark.parametrize('balance_after', [9725, 11183])
+def test_douyin_shopping_checks_balance_after_app_reports_network_error(monkeypatch, recorded_countdowns, balance_after):
+    pending = douyin_shopping_frame(('0秒', .865, .768), ('网络错误，请检查并重新进入页面', .50, .49))
+    panel = douyin_shopping_frame(('任务面板', .50, .52), ('逛街得奖励', .18, .60), ('已完成', .83, .62))
+    board = douyin_shopping_frame(('赚钱任务', .50, .06), ('金币收益9725', .19, .12))
+    refreshed = douyin_shopping_frame(('赚钱任务', .50, .06), (f'金币收益{balance_after}', .19, .12))
+    frames = iter((panel, refreshed, refreshed, refreshed))
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    monkeypatch.setattr(douyin, 'capture', frames.__next__)
+    monkeypatch.setattr(douyin, 'input_cmd', lambda *args: None)
+    monkeypatch.setattr(douyin, 'reach_task_page', lambda **_kwargs: board)
+    if balance_after == 9725:
+        with pytest.raises(douyin.RunError, match='抖音提示网络错误，未确认金币到账'):
+            douyin._settle_shopping_visit(pending, before=None, balance=9725)
+    else:
+        assert douyin._settle_shopping_visit(pending, before=None, balance=9725) is refreshed
+
+
+def douyin_chest_frame(*labels, task_page=False, popup=False):
+    result = object.__new__(douyin.Screen)
+    result.width, result.height, result.png = 1080, 2400, b''
+    result.task_page = lambda: task_page
+    result.popup_suspected = lambda: popup
+    result.lines = [douyin.ScreenText(text, (x - width / 2, y - .01, width, .02))
+                    for text, x, y, width in labels]
+    return result
+
+
+def test_douyin_chest_waits_for_digits_and_keeps_watching_all_offers(monkeypatch, recorded_countdowns):
+    reward = ('获得开宝箱奖励 +12金币', .50, .39, .32)
+    chest = ('开宝箱得金币', .87, .84, .13)
+    boost = ('看广告再赚', .44, .63, .14)
+    claim = ('领取奖励', .50, .63, .13)
+    initial = douyin_chest_frame(chest, task_page=True)
+    rolling = [douyin_chest_frame(reward, boost, (str(amount), .56, .63, .05), popup=True)
+               for amount in (12, 780, 780, 328)]
+    mixed = douyin_chest_frame(reward, boost, ('328', .56, .63, .05), ('328金币', .51, .71, .12), popup=True)
+    def countdown(seconds):
+        return douyin_chest_frame((f'{seconds}秒后可领奖励', .83, .065, .23))
+
+    finished = douyin_chest_frame(('领取成功', .83, .065, .16))
+    bare_offer = douyin_chest_frame(claim, task_page=True, popup=True)
+    small_offer = douyin_chest_frame(('再看一个视频额外获得', .50, .38, .32), ('5金币', .50, .46, .1), claim, popup=True)
+    receipt = douyin_chest_frame(('恭喜累计获得奖励', .50, .43, .24), ('开心收下', .50, .70, .14), popup=True)
+    board = douyin_chest_frame(task_page=True)
+    frames = iter([*rolling, mixed, mixed, countdown(28), finished, bare_offer, bare_offer, countdown(18), finished,
+                   small_offer, countdown(9), finished, receipt, board, board])
+    clicks = []
+    clock = [0.0]
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: clock[0],
+                                                      sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+    monkeypatch.setattr(douyin, 'capture', lambda: next(frames))
+    monkeypatch.setattr(douyin.task_log, 'write', lambda *args, **kwargs: None)
+    monkeypatch.setattr(douyin, 'tap', lambda target, page, **kwargs: clicks.append((target.text, page)))
+    monkeypatch.setattr(douyin, 'tap_text', lambda target, page: clicks.append((target.text, page)))
+    assert douyin.run_chest(initial) is board
+    assert [text for text, _ in clicks] == ['开宝箱得金币', '看广告再赚', '领取成功', '领取奖励', '领取成功',
+                                           '领取奖励', '领取成功', '开心收下']
+    assert clicks[1][1] is mixed
+    assert recorded_countdowns == [28, 18, 9]
+
+
+def test_douyin_chest_does_not_click_when_reward_never_stabilizes(monkeypatch):
+    reward = ('获得开宝箱奖励 +12金币', .50, .39, .32)
+    frames = [douyin_chest_frame(reward, (f'看广告再赚{amount}金币', .50, .62, .32), popup=True)
+              for amount in (32, 226, 32, 226)]
+    moment = [0.0]
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: moment[0],
+                                                      sleep=lambda seconds: moment.__setitem__(0, moment[0] + 5)))
+    monkeypatch.setattr(douyin, 'capture', iter(frames).__next__)
+    monkeypatch.setattr(douyin, 'tap_text', lambda *args: pytest.fail('unstable amount was clicked'))
+    monkeypatch.setattr(douyin, 'unknown', lambda page, stage: douyin.UnresolvedScreen(stage))
+    with pytest.raises(douyin.UnresolvedScreen, match='滚动金币'):
+        douyin._settle_chest(frames[0])
+
+
+def test_kuaishou_search_runs_countdown_receipt_back_offer_and_list(monkeypatch, recorded_countdowns):
+    line = kuaishou.Line
+    initial = [line('推荐热词', 95, 780, 160, 24), line('游戏', 240, 950, 100, 26),
+               line('去搜索', 900, 1005, 95, 36)]
+    assert kuaishou._search_page(initial)
+    assert [word for word, _ in kuaishou._search_keywords(initial)] == ['游戏']
+    timer = [line('24秒后可领取20金币', 115, 135, 250, 35)]
+    finished = [line('已成功领取20金币', 115, 135, 250, 35)]
+    offer = [line('再看1个最高领20000金币', 360, 920, 350, 42), line('领取奖励', 440, 1180, 165, 48)]
+    frames = iter([(timer, finished), (finished, offer), (initial,)])
+    clicked, backed = [], []
+    app = object.__new__(kuaishou.KuaishouRewards)
+    app._search_frames = lambda budget: iter(next(frames))
+    app._search_back = lambda: backed.append(True)
+    app.tap_target = lambda bounds, text, **kwargs: clicked.append(text)
+    monkeypatch.setattr(kuaishou, 'report_progress', lambda *args, **kwargs: None)
+    receipt = app._watch_search_ad(None)
+    assert receipt.amount == 20
+    assert app._after_search_ad(receipt.amount) is None
+    assert app._after_search_ad(receipt.amount) is initial
+    assert recorded_countdowns == [24]
+    assert clicked == ['领取奖励'] and backed == [True]
+
+
+def test_kuaishou_waits_for_a_new_receipt_before_emitting_credit(monkeypatch, recorded_countdowns):
+    line = kuaishou.Line
+    previous = kuaishou.SearchAdReceipt(20, frozenset())
+    same = [line('已成功领取20金币', 115, 135, 250, 35)]
+    app = object.__new__(kuaishou.KuaishouRewards)
+    app._search_frames = lambda budget: iter([same, same])
+    app.adb = SimpleNamespace(active_time=iter([5, 12]).__next__)
+    credits = []
+    monkeypatch.setattr(progress, 'coin_event', lambda *args, **kwargs: credits.append(args))
+    assert app._watch_search_ad(previous) == previous
+    assert credits == []
+
+
+def test_kuaishou_search_reads_top_left_receipt_with_missing_ocr_character():
+    line = kuaishou.Line
+    assert kuaishou._search_ad_badge([line('丷已成功领取20币×', 71, 142, 398, 34)]) == (None, 20)
+    assert kuaishou._search_ad_badge([line('已成功领取20币', 71, 142, 398, 34)]) is None
+    assert kuaishou._search_ad_badge([line('已成功领取20币×', 71, 442, 398, 34)]) is None
+
+
+def test_kuaishou_search_isolates_reward_text_from_bright_ad(monkeypatch):
+    image = Image.new('RGB', (1080, 2400), '#e8fa3b')
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((55, 135, 83, 170), fill='#f42158')
+    draw.rectangle((133, 143, 146, 161), fill='#f8f8f8')
+    png = io.BytesIO()
+    image.save(png, format='PNG')
+
+    def read(screen, bounds):
+        with Image.open(io.BytesIO(screen.png)) as mask:
+            assert mask.getpixel((0, 0)) == 255
+            assert mask.getpixel((50, 50)) == 0
+        return [ocr.Line('已成功领取20金币', .5, .5, .9, .6)]
+
+    monkeypatch.setattr(ocr, 'read_crop', read)
+    assert kuaishou._search_ad_badge(kuaishou._search_bright_badge(png.getvalue())) == (None, 20)
+
+
+@pytest.mark.parametrize('amount, prompt', [(8, '下载并体验20秒额外多得金币'), (5, '点击并体验额外多得金币')])
+def test_kuaishou_search_closes_experience_offer_with_visible_x(monkeypatch, amount, prompt):
+    line = kuaishou.Line
+    popup = [line(f'本次有额外{amount}金币', 330, 1018, 420, 52), line(prompt, 315, 1124, 450, 44),
+             line('领取额外金币', 455, 1296, 171, 44)]
+    receipt = [line('已成功领取20金币', 115, 135, 250, 35)]
+    board = [line('推荐热词', 95, 780, 160, 24)]
+    image = Image.new('RGB', (1080, 2400), '#fff3f6')
+    draw = ImageDraw.Draw(image)
+    for points in ((843, 849, 865, 872), (843, 872, 865, 849)):
+        draw.line(points, fill='#898586', width=5)
+    png = io.BytesIO()
+    image.save(png, format='PNG')
+    app = object.__new__(kuaishou.KuaishouRewards)
+    app.adb = SimpleNamespace(screenshot=png.getvalue)
+    app._search_frames = lambda timeout: iter([receipt, popup, popup, board])
+    actions = []
+    app._search_back = lambda: actions.append('返回')
+
+    def tap(bounds, text, *, locate_line, focus_search):
+        assert focus_search
+        assert locate_line(receipt) is None
+        assert locate_line(popup).bounds == bounds
+        assert 835 < bounds[0] < bounds[2] < 875
+        actions.append(text)
+
+    app.tap_target = tap
+    monkeypatch.setattr(kuaishou, 'report_progress', lambda *args, **kwargs: None)
+    assert app._after_search_ad(20) is board
+    assert actions == ['返回', '关闭额外金币弹窗']
+    assert not kuaishou._search_experience_bonus(popup[1:])
+
+
+def test_kuaishou_search_leaves_unverified_download_dialog_untouched():
+    line = kuaishou.Line
+    popup = [line('本次有额外8金币', 330, 1018, 420, 52), line('下载并体验20秒额外多得金币', 315, 1124, 450, 44),
+             line('领取额外金币', 455, 1296, 171, 44)]
+    app = object.__new__(kuaishou.KuaishouRewards)
+    image = png_frame(1080, 2400)
+    app.adb = SimpleNamespace(screenshot=lambda: image)
+    app._search_frames = lambda timeout: iter([popup])
+    app.tap_target = lambda *args, **kwargs: pytest.fail('unverified prompt was clicked')
+    with pytest.raises(kuaishou.UnresolvedScreen, match='未确认续看弹窗或返回推荐热词'):
+        app._after_search_ad(20)
+
+
+@pytest.mark.parametrize('previous', [None, kuaishou.SearchAdReceipt(20, frozenset())])
+def test_kuaishou_search_returns_from_live_to_offer_then_settles(monkeypatch, recorded_countdowns, previous):
+    line = kuaishou.Line
+    live = [line('1，1万观看丿×', 816, 108, 222, 56)]
+    coupon = live + [line('主播新人券', 255, 732, 290, 50), line('领取后自动关注', 419, 1454, 243, 33)]
+    offer = watch_ad_offer(20000)
+    countdown = [line('19秒后可领取20金币', 115, 135, 250, 35)]
+    receipt = [line('已成功领取20金币', 115, 135, 250, 35)]
+    board = [line('推荐热词', 95, 780, 160, 24)]
+    frames = iter(((coupon, coupon, coupon, live, offer), (offer,), (countdown, receipt), (receipt, board)))
+    app = object.__new__(kuaishou.KuaishouRewards)
+    app.adb = SimpleNamespace(active_time=iter((0, 29, 30, 33)).__next__,
+                              foreground=lambda: 'kuaishou/PhotoDetailActivity')
+    app._search_frames = lambda budget: iter(next(frames))
+    actions, credits = [], []
+    app._search_back = lambda: actions.append('返回')
+
+    def tap(bounds, text, *, locate_line, focus_search):
+        assert focus_search
+        if text == '关闭直播间':
+            assert bounds == (996, 108, 1038, 164)
+            assert locate_line(offer) is None
+            assert locate_line(coupon) is None
+        actions.append(text)
+
+    app.tap_target = tap
+    monkeypatch.setattr(progress, 'coin_event', lambda task, amount: credits.append(amount))
+    monkeypatch.setattr(kuaishou, 'report_progress', lambda *args, **kwargs: None)
+    assert app._finish_search_keyword(previous) is board
+    assert actions == ['返回', '关闭直播间', '领取奖励', '返回']
+    assert recorded_countdowns == [19]
+    assert credits == [20]
+
+
+def test_kuaishou_search_accepts_direct_return_after_a_confirmed_credit(monkeypatch, recorded_countdowns):
+    board = [kuaishou.Line('推荐热词', 95, 780, 160, 24)]
+    app = object.__new__(kuaishou.KuaishouRewards)
+    app._search_frames = lambda budget: iter((board,))
+    monkeypatch.setattr(progress, 'coin_event', lambda *args: pytest.fail('duplicate credit'))
+    assert app._finish_search_keyword(kuaishou.SearchAdReceipt(20, frozenset())) is board
+
+
+def test_kuaishou_search_uses_livestream_channel_to_confirm_short_audience_label():
+    line = kuaishou.Line
+    counter = line('34 ×', 910, 109, 128, 40)
+    channel = line('山卖货频道〉', 845, 215, 200, 31)
+    assert kuaishou._search_live_close([counter]) is None
+    assert kuaishou._search_live_close([counter, channel]).bounds == (998, 109, 1038, 149)
+
+
+def test_kuaishou_search_confirms_live_close_icon_when_ocr_misses_audience_label():
+    channel = kuaishou.Line('卖货频道', 845, 215, 200, 31)
+    image = Image.new('RGB', (1080, 2400), '#343b45')
+    draw = ImageDraw.Draw(image)
+    draw.line((1002, 112, 1034, 145), fill='#dcdcdc', width=6)
+    draw.line((1002, 145, 1034, 112), fill='#dcdcdc', width=6)
+    png = io.BytesIO()
+    image.save(png, format='PNG')
+    assert kuaishou._search_live_close([], png.getvalue) is None
+    assert kuaishou._search_live_close([channel], png.getvalue).bounds == (1000, 111, 1037, 148)
+
+
+def test_kuaishou_search_recrops_missing_title_and_rechecks_an_unstable_row(monkeypatch):
+    line = kuaishou.Line
+    button = line('去搜索', 884, 1132, 101, 33)
+    header = line('推荐热词', 95, 980, 160, 32)
+    end = line('暂无更多热词', 400, 1650, 200, 30)
+    corrected = line('软件', 243, 1100, 84, 36)
+    app = object.__new__(kuaishou.KuaishouRewards)
+    app.adb = SimpleNamespace(recovery_seconds=0)
+    app.deadline = 60
+    app.rules = kuaishou.load_rules('kuaishou')
+    regions = []
+
+    def ocr_region(png, bounds):
+        regions.append(bounds)
+        return [corrected]
+
+    app._ocr_region = ocr_region
+    fresh = app._focus_search_page(b'', [header, button, end])
+    assert kuaishou._search_keywords(fresh) == [('软件', button)]
+    assert regions == [(230, 1083, 480, 1155)]
+    app._wait_search_page = lambda: fresh
+    app._finish_search_keyword = lambda: fresh
+    app._leave_search_page = lambda: None
+    markers = []
+
+    def tap(bounds, label, *, locate_line, **kwargs):
+        marker = locate_line(fresh)
+        markers.append(marker)
+        if marker is None:
+            raise kuaishou.ScreenNotRecognized('位置未稳定')
+
+    app.tap_target = tap
+    monkeypatch.setattr(kuaishou, 'time', SimpleNamespace(time=lambda: 0))
+    monkeypatch.setattr(kuaishou, 'report_progress', lambda *args, **kwargs: None)
+    initial = [header, line('车件', corrected.x, corrected.y, corrected.w, corrected.h), button, end]
+    assert app._run_search(initial) == 'done:已处理 1 个推荐热词'
+    assert markers == [None, button]
+
+
+def watch_ad_offer(amount):
+    line = kuaishou.Line
+    return [line('再看1个', 420, 1005, 240, 45), line(f'最高领{amount}金币', 350, 1105, 380, 48),
+            line('领取奖励', 455, 1311, 169, 41)]
+
+
+def test_kuaishou_search_rechecks_unstable_offer_without_assuming_tap():
+    app = object.__new__(kuaishou.KuaishouRewards)
+    offer = watch_ad_offer(20000)
+    receipt = [kuaishou.Line('已成功领取20金币', 115, 135, 250, 35)]
+    app._search_frames = lambda timeout: iter((receipt, offer, receipt, offer))
+    app._search_back = lambda: None
+    attempts = []
+
+    def tap(bounds, text, **kwargs):
+        attempts.append(text)
+        if len(attempts) == 1:
+            raise kuaishou.ScreenNotRecognized('位置未稳定')
+
+    app.tap_target = tap
+    assert app._after_search_ad(20) is None
+    assert attempts == ['领取奖励', '领取奖励']
+
+
+@pytest.mark.parametrize('maximum, offer_progress, closes', [
+    (99, kuaishou.SearchOfferProgress(), True),
+    (20000, kuaishou.SearchOfferProgress(20000, 2), True),
+    (20000, kuaishou.SearchOfferProgress(20000, 1), False),
+    (19999, kuaishou.SearchOfferProgress(20000, 2), False),
+])
+def test_kuaishou_search_skips_low_and_repeated_low_settlements(maximum, offer_progress, closes):
+    line = kuaishou.Line
+    offer = watch_ad_offer(maximum) + [line('坚持退出', 465, 1450, 150, 36)]
+    board = [line('推荐热词', 95, 780, 160, 24)]
+    app = object.__new__(kuaishou.KuaishouRewards)
+    app._search_frames = lambda timeout: iter((offer, board))
+    clicked = []
+    app.tap_target = lambda bounds, text, **kwargs: clicked.append(kwargs['locate_line'](offer).text)
+    assert app._after_search_ad(20, offer_progress) is (board if closes else None)
+    assert clicked == ['坚持退出' if closes else '领取奖励']
+
+
+def watch_ad_fixture(monkeypatch, frames):
+    app = object.__new__(kuaishou.KuaishouRewards)
+    app.adb = SimpleNamespace(active_time=lambda: clock['now'])
+    actions = []
+    clock = {'now': 0.0}
+
+    def observe(timeout):
+        for timestamp, activity, lines in frames:
+            clock['now'] = timestamp
+            yield f'{kuaishou.PKG}/example.{activity}', lines
+
+    app._reward_ad_frames = observe
+    app.tap_target = lambda bounds, text, **kwargs: actions.append(text)
+    app._search_back = lambda: actions.append('返回')
+    monkeypatch.setattr(kuaishou, 'report_progress', lambda *args, **kwargs: None)
+    row = kuaishou.TaskRow(kuaishou.WATCH_AD_TASK, '领福利', (900, 1658, 990, 1688), y=1622)
+    return app, row, actions
+
+
+@pytest.mark.parametrize('amount', [99, 100, 3000])
+def test_kuaishou_watch_ad_follows_live_offer_and_reward(monkeypatch, recorded_countdowns, amount):
+    line = kuaishou.Line
+    board = [line('任务中心', 100, 95, 180, 32)]
+    live = [line('山更多直播〉', 840, 208, 202, 42), line('免费预约', 270, 1470, 150, 40)]
+    offer = watch_ad_offer(amount)
+    offer.append(line('坚持退出', 450, 1500, 180, 45))
+    frames = [(0, 'HomeActivity', board), (2, 'PhotoDetailActivity', live),
+              (18, 'PhotoDetailActivity', live), (33, 'PhotoDetailActivity', live),
+              (35, 'PhotoDetailActivity', offer)]
+    if amount >= 100:
+        frames.extend([
+            (42, 'PhotoDetailActivity', [line('24秒后可领取120金币', 115, 135, 270, 35)]),
+            (69, 'PhotoDetailActivity', [line('已成功领取120金币', 115, 135, 260, 35)]),
+        ])
+    frames.append((72, 'HomeActivity', board))
+    app, row, actions = watch_ad_fixture(monkeypatch, frames)
+
+    if amount >= 100:
+        assert app._run_watch_ad(row) == 'receipt'
+        assert actions == ['领福利', '返回', '领取奖励', '返回']
+        assert recorded_countdowns == [24]
+    else:
+        assert app._run_watch_ad(row) == 'declined'
+        assert actions == ['领福利', '返回', '坚持退出']
+
+
+def test_kuaishou_watch_ad_stops_if_same_offer_reappears_without_new_ad(monkeypatch, recorded_countdowns):
+    offer = watch_ad_offer(3000)
+    live = [kuaishou.Line('更多直播', 850, 208, 188, 42)]
+    app, row, actions = watch_ad_fixture(monkeypatch, [
+        (2, 'PhotoDetailActivity', offer), (4, 'PhotoDetailActivity', offer),
+        (8, 'PhotoDetailActivity', live), (41, 'PhotoDetailActivity', live),
+        (45, 'PhotoDetailActivity', offer),
+    ])
+    with pytest.raises(kuaishou.UnresolvedScreen, match='未确认新广告或到账'):
+        app._run_watch_ad(row)
+    assert actions == ['领福利', '领取奖励', '返回']
+
+
+def test_kuaishou_watch_ad_records_verified_balance_delta(monkeypatch):
+    app, row, actions = watch_ad_fixture(monkeypatch, [])
+    app.scroll_top = lambda: []
+    app._locate = lambda *args, **kwargs: row
+    app.deny_reason = lambda row: None
+    app.adb.serial = 'test-device'
+    balances = iter([351, 351, 471])
+    app.adb.pause = lambda seconds: None
+    app.read_center_coins = balances.__next__
+    app._run_watch_ad = lambda watched: actions.append(watched.title) or 'returned'
+    ledger = []
+
+    def start(key, title, before, *, serial):
+        ledger.append((key, title, before, serial))
+        return SimpleNamespace(finish=lambda after, status: ledger.append((after, status)))
+
+    monkeypatch.setattr(kuaishou.earnings, 'start', start)
+    assert app.open_task(kuaishou.WATCH_AD_TASK) == 0
+    assert actions == [kuaishou.WATCH_AD_TASK]
+    assert ledger == [('kuaishou', kuaishou.WATCH_AD_TASK, 351, 'test-device'), (471, 'done')]
+
+
+def test_kuaishou_ocr_ignores_malformed_and_offscreen_boxes(monkeypatch):
+    source = b'inf\t0\t10\t10\tbad\n0\t0\t10000\t10\toffscreen\n10\t20\t20\t10\tvalid\n'
+    monkeypatch.setattr(ocr, 'helper_output', lambda *args, **kwargs: source)
+    assert kuaishou.Ocr().read(png_frame()) == [kuaishou.Line('valid', 10, 20, 20, 10)]
+
+
+@pytest.mark.parametrize('arguments', [('--minutes', 'nan'), ('--minutes', '-1'), ('--rounds', '0'), ('--only', '[')])
+def test_kuaishou_rejects_invalid_cli_before_any_device_action(arguments):
+    with pytest.raises(SystemExit) as error:
+        kuaishou._run_cli(arguments)
+    assert error.value.code == 2
+
+
+def test_soda_reconnects_queries_within_current_device_only(monkeypatch):
+    sleeps, commands = [], []
+    frame = png_frame()
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append))
+    monkeypatch.setattr(progress, 'pause_countdown', nullcontext)
+    monkeypatch.setattr(progress, 'emit', lambda *args, **kwargs: None)
+    monkeypatch.setattr(soda, 'report', lambda *args, **kwargs: None)
+
+    def run(self, *args, **kwargs):
+        commands.append(args)
+        if len(commands) == 1:
+            raise device.AdbTransportError('device offline')
+        if args == ('get-state',):
+            return b'offline'
+        return frame if args[0] == 'exec-out' else b''
+
+    monkeypatch.setattr(device.Adb, 'run', run)
+    target = '192.0.2.2:4321'
+    adb = soda.FullAutoAdb(target)
+    assert adb.screencap() == frame
+    assert ('disconnect', target) in commands and ('connect', target) in commands
+    assert sleeps == [5] and adb.recovery_time == 5
+
+
+@pytest.mark.parametrize('with_end_marker', [False, True])
+def test_adb_rejects_truncated_png_even_when_screencap_exits_successfully(monkeypatch, with_end_marker):
+    frame = png_frame()
+    partial = frame[:len(frame) // 2]
+    if with_end_marker:
+        partial += frame[-12:]
+    monkeypatch.setattr(device.subprocess, 'run', lambda *args, **kwargs:
+                        subprocess.CompletedProcess(args, 0, partial, b''))
+    with pytest.raises(device.AdbScreenshotError, match='截图'):
+        device.Adb('device').screencap()
+
+
+@pytest.mark.parametrize('recovers', [True, False])
+def test_soda_discards_truncated_capture_and_sends_only_recovered_frame_to_ocr(monkeypatch, recovers):
+    frame = png_frame()
+    partial = frame[:len(frame) // 2]
+    sleeps, commands, ocr_inputs = [], [], []
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append))
+    monkeypatch.setattr(progress, 'pause_countdown', nullcontext)
+    monkeypatch.setattr(progress, 'emit', lambda *args, **kwargs: None)
+    monkeypatch.setattr(soda, 'report', lambda *args, **kwargs: None)
+
+    def run(command, **kwargs):
+        args = tuple(command[3:])
+        commands.append(args)
+        if args == device.SCREENSHOT_COMMAND:
+            output = frame if recovers and ('connect', target) in commands else partial
+        else:
+            output = b'offline' if args == ('get-state',) else b''
+        return subprocess.CompletedProcess(command, 0, output, b'')
+
+    def recognize(args, **kwargs):
+        ocr_inputs.append(Path(args[1]).read_bytes())
+        return b'{"width":100,"height":200,"lines":[]}'
+
+    monkeypatch.setattr(device.subprocess, 'run', run)
+    monkeypatch.setattr(ocr, 'helper_output', recognize)
+    target = '192.0.2.2:4321'
+    adb = soda.FullAutoAdb(target)
+    if not recovers:
+        with pytest.raises(soda.FullAutoConnectionLost, match='60 秒未恢复'):
+            ocr.capture(adb)
+        assert not ocr_inputs
+        assert sleeps == [5] * 12
+        return
+    assert ocr.capture(adb).png == frame
+    assert ocr_inputs == [frame]
+    assert commands == [device.SCREENSHOT_COMMAND, ('get-state',), ('disconnect', target),
+                        ('connect', target), device.SCREENSHOT_COMMAND]
+    assert sleeps == [5]
+
+
+def test_soda_single_task_uses_reconnect_and_exits_cleanly_if_it_expires(monkeypatch):
+    recover_modes = []
+    adb = SimpleNamespace(foreground=lambda: 'com.luna.music/Activity')
+    rules = SimpleNamespace(get=lambda key, default: default)
+
+    def create_session(*, recover_adb):
+        recover_modes.append(recover_adb)
+        return SimpleNamespace(adb=adb, rules=rules, audit=True)
+
+    def auto_run(*args, **kwargs):
+        raise soda.FullAutoConnectionLost('读取手机截图失败后，ADB 连续 60 秒未恢复')
+
+    messages = []
+    monkeypatch.setattr(soda, 'Session', create_session)
+    monkeypatch.setattr(soda, 'auto_run', auto_run)
+    monkeypatch.setattr(soda, 'report', lambda event, message, **kwargs: messages.append((message, kwargs['task'])))
+    assert soda._run_cli(['auto', 'listen']) == 1
+    assert recover_modes == [True]
+    assert messages == [('读取手机截图失败后，ADB 连续 60 秒未恢复', 'listen')]
+
+
+def test_search_reconnect_does_not_replay_a_touch(monkeypatch):
+    sleeps, calls = [], []
+    monkeypatch.setattr(kuaishou, 'time', SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append))
+    monkeypatch.setattr(progress, 'pause_countdown', nullcontext)
+    monkeypatch.setattr(progress, 'emit', lambda *args, **kwargs: None)
+    monkeypatch.setattr(kuaishou, 'report_progress', lambda *args, **kwargs: None)
+
+    def run(self, args, **kwargs):
+        calls.append(args)
+        if len(args) > 1 and args[1].startswith('input '):
+            return subprocess.CompletedProcess(args, 1, '', 'error: closed')
+        return subprocess.CompletedProcess(args, 0, 'device', '')
+
+    monkeypatch.setattr(kuaishou.Adb, '_run', run)
+    adb = kuaishou.SearchAdb('test-usb', SimpleNamespace())
+    command = ('shell', 'input tap 100 200')
+    with pytest.raises(kuaishou.SearchActionUnconfirmed):
+        adb._run(command)
+    assert calls == [command, ('get-state',), adb.FOREGROUND]
+    assert adb.recovery_seconds == 5
+
+
+def test_soda_full_auto_keeps_task_order_gap_and_daily_stop(monkeypatch):
+    waits, starts = [], []
+    page = ocr.Screen(b'', 100, 200, [])
+    button = ocr.Line('开始', .8, .4, .08, .02)
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: sum(waits)))
+    monkeypatch.setattr(soda, '_start_fortune_task', lambda session: page)
+    monkeypatch.setattr(soda, 'set_task', lambda key: None)
+    monkeypatch.setattr(soda, 'report', lambda *args, **kwargs: None)
+    monkeypatch.setattr(progress, 'wait', lambda *args: waits.append(args[-1]))
+
+    def scan(session, key, top):
+        if key in {'listen', 'watch'} or any(task == key for task, _ in starts):
+            return soda.TaskAvailability(daily_done=True, done_text='明日再来'), None
+        return soda.TaskAvailability(button=button), (page, button)
+
+    def execute(session, key, *, prepared):
+        assert prepared == (page, (page, button))
+        starts.append((key, sum(waits)))
+        assert len(starts) <= 4
+        return 0
+
+    monkeypatch.setattr(soda, '_scan_full_auto_task', scan)
+    monkeypatch.setattr(soda, 'auto_run', execute)
+    assert soda.run_full_auto(SimpleNamespace(shop_done_on=None)) == 0
+    assert [key for key, _ in starts] == ['chest', 'shop', 'ad', 'flip-card']
+    assert all(current - previous >= 30 for (_, previous), (_, current) in zip(starts, starts[1:]))
+
+
+def flip_board():
+    line = ocr.Line
+    return ocr.Screen(b'', 1080, 2400, [
+        line('福利中心', .287, .056, .19, .02),
+        line('金币收益23683', .165, .103, .22, .02),
+        line('翻卡赢金币最高9999', .269, .461, .38, .02),
+        line('已得8金币，翻十位卡最高得98', .269, .490, .40, .02),
+        line('去翻卡', .852, .474, .10, .02),
+        line('查额成功领大奖', .284, .695, .35, .02),
+        line('去领取', .852, .707, .10, .02),
+    ])
+
+
+def test_soda_flip_defers_only_after_stable_unchanged_welfare(monkeypatch):
+    board = flip_board()
+    clicks, outcomes = [], []
+    session = SimpleNamespace(adb=SimpleNamespace(serial='test-device'), capture_in_app=lambda: board,
+                              tap_line=lambda line, page, **kwargs: clicks.append(line.text), coins=lambda: 23683)
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(sleep=lambda seconds: None))
+    monkeypatch.setattr(soda.earnings, 'start', lambda *args, **kwargs: SimpleNamespace(
+        finish=lambda after, status: outcomes.append((after, status))))
+    button = soda._fortune_row(board, 'flip-card').button
+    assert button is not None
+    assert soda.auto_run(session, 'flip-card', prepared=(board, (board, button))) == soda.AUTO_RETRY_LATER
+    assert clicks == ['去翻卡']
+    assert outcomes == [(23683, 'unconfirmed')]
+
+
+@pytest.mark.parametrize('state', ['unknown', 'ad', 'changed-rank'])
+def test_soda_flip_preserves_unconfirmed_or_active_page(monkeypatch, state):
+    board = flip_board()
+    invalid = ocr.Screen(b'', 1080, 2400, [])
+    if state == 'ad':
+        invalid.lines = [ocr.Line('24秒后可领奖励', .82, .07, .20, .02)]
+    if state == 'changed-rank':
+        invalid = flip_board()
+        invalid.lines[3].text = '已得28金币，翻百位卡最高得998'
+    frames = iter([board, invalid, board, invalid])
+    clicks = []
+    session = SimpleNamespace(capture_in_app=lambda: next(frames),
+                              tap_line=lambda line, page, **kwargs: clicks.append(line.text))
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(sleep=lambda seconds: None))
+    button = soda._fortune_row(board, 'flip-card').button
+    assert button is not None
+    with pytest.raises(soda.UnconfirmedAd) as error:
+        soda._task_flip(session, entry=(board, button))
+    assert type(error.value) is soda.UnconfirmedAd
+    assert clicks == ['去翻卡']
+
+
+def test_soda_flip_resumes_from_tens_and_watches_three_card_ads(monkeypatch):
+    board = flip_board()
+    panels = [ocr.Screen(b'', 1080, 2400, [ocr.Line(f'看广告翻{rank}位卡', .50, .60, .24, .02)])
+              for rank in '十百千']
+    reward = ocr.Screen(b'', 1080, 2400, [ocr.Line('恭喜累计翻出198金币', .50, .44, .32, .03),
+                                        ocr.Line('开心收下', .50, .60, .16, .02)])
+    frames = iter([*panels, reward, board])
+    clicks, ads = [], []
+    session = SimpleNamespace(capture_in_app=lambda: next(frames),
+                              tap_line=lambda line, page, **kwargs: clicks.append(line.text))
+    monkeypatch.setattr(soda, '_watch_ad', lambda session, *, return_to_reward: ads.append(return_to_reward))
+    button = soda._fortune_row(board, 'flip-card').button
+    assert button is not None
+    assert soda._task_flip(session, entry=(board, button)) == '已翻开 4/4 张，本次观看 3 个广告'
+    assert clicks == ['去翻卡', '看广告翻十位卡', '看广告翻百位卡', '看广告翻千位卡', '开心收下']
+    assert ads == [True] * 3
+
+
+def test_soda_service_busy_toast_prevents_clicking_the_inline_card(monkeypatch):
+    board = flip_board()
+    clicks = []
+
+    def tap(line, page, *, after_input):
+        clicks.append(line.text)
+        after_input()
+
+    session = SimpleNamespace(adb=SimpleNamespace(screencap=lambda: b'early frame'), tap_line=tap,
+                              capture_in_app=lambda: board)
+    toast = ocr.Line('系统繁忙，请稍后重试', .50, .77, .35, .02)
+    monkeypatch.setattr(ocr, 'read_crop', lambda frame, bounds: [toast])
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(sleep=lambda seconds: None))
+    button = soda._fortune_row(board, 'flip-card').button
+    with pytest.raises(soda.FlipEntryNotOpened, match='系统繁忙'):
+        soda._open_flip_panel(session, board, button)
+    assert clicks == ['去翻卡']
+
+
+def test_soda_taps_only_the_confirmed_highlighted_next_card(monkeypatch):
+    board = flip_board()
+    card = ocr.Line('十位卡', .607, .608, .08, .02)
+    board.lines.append(card)
+    image = Image.new('RGB', (board.width, board.height), 'black')
+    buffer = io.BytesIO()
+    image.save(buffer, format='PNG')
+    board.png = buffer.getvalue()
+    assert soda._inline_flip_card(board, 1) is None
+    image.paste((255, 185, 92), (596, 1240, 716, 1301))
+    buffer = io.BytesIO()
+    image.save(buffer, format='PNG')
+    board.png = buffer.getvalue()
+    assert soda._inline_flip_card(board, 1) is card
+
+    reward = ocr.Screen(b'', 1080, 2400, [ocr.Line('看广告翻十位卡', .50, .60, .24, .02)])
+    screens = iter([board] * 4 + [reward])
+    clicks = []
+    session = SimpleNamespace(capture_in_app=lambda: next(screens),
+                              tap_line=lambda line, page, **kwargs: clicks.append(line.text))
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(sleep=lambda seconds: None))
+    button = soda._fortune_row(board, 'flip-card').button
+    assert soda._open_flip_panel(session, board, button) is reward
+    assert clicks == ['去翻卡', '十位卡']
+
+
+def test_soda_direct_inline_ad_is_watched_before_next_card_and_final_claim(monkeypatch):
+    board = flip_board()
+    active_ad = ocr.Screen(b'', 1080, 2400, [ocr.Line('广告', .11, .06, .05, .02),
+                                           ocr.Line('24秒后可领奖励', .82, .07, .20, .02)])
+    next_card = ocr.Screen(b'', 1080, 2400, [ocr.Line('看广告翻百位卡', .50, .60, .24, .02)])
+    last_card = ocr.Screen(b'', 1080, 2400, [ocr.Line('看1个广告翻千位卡', .50, .60, .24, .02)])
+    reward = ocr.Screen(b'', 1080, 2400, [ocr.Line('恭喜累计翻出', .50, .40, .28, .02),
+                                        ocr.Line('1168金币', .50, .49, .18, .02),
+                                        ocr.Line('直接领取', .50, .60, .16, .02)])
+    frames = iter([board] * 4 + [active_ad, next_card, last_card, reward, board])
+    card = ocr.Line('十位卡', .61, .62, .08, .02)
+    monkeypatch.setattr(soda, '_inline_flip_card', lambda page, rank: card if rank == 1 else None)
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(sleep=lambda seconds: None))
+    actions = []
+
+    def watch(session, *, return_to_reward, initial=None):
+        assert return_to_reward
+        actions.append('直接打开的广告' if initial is active_ad else '弹窗按钮打开的广告')
+
+    monkeypatch.setattr(soda, '_watch_ad', watch)
+    session = SimpleNamespace(capture_in_app=lambda: next(frames),
+                              tap_line=lambda line, page, **kwargs: actions.append(line.text))
+    button = soda._fortune_row(board, 'flip-card').button
+    assert soda._task_flip(session, entry=(board, button)) == '已翻开 4/4 张，本次观看 3 个广告'
+    assert actions == ['去翻卡', '十位卡', '直接打开的广告', '看广告翻百位卡', '弹窗按钮打开的广告',
+                       '看1个广告翻千位卡', '弹窗按钮打开的广告', '直接领取']
+
+
+@pytest.mark.parametrize('retry_outcome', [0, soda.AUTO_RETRY_LATER, 1])
+def test_soda_full_auto_checks_other_tasks_and_retries_flip_after_cooldown(monkeypatch, retry_outcome):
+    board = flip_board()
+    button = soda._fortune_row(board, 'flip-card').button
+    waits, checks, starts = [], [], []
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: sum(waits)))
+    monkeypatch.setattr(soda, '_start_fortune_task', lambda session: board)
+    monkeypatch.setattr(soda, 'set_task', lambda key: None)
+    monkeypatch.setattr(soda, 'report', lambda *args, **kwargs: None)
+    monkeypatch.setattr(progress, 'wait', lambda *args: waits.append(args[-1]))
+
+    def scan(session, key, top):
+        checks.append((key, sum(waits)))
+        if key == 'flip-card':
+            return soda.TaskAvailability(button=button), (board, button)
+        return soda.TaskAvailability(daily_done=True, done_text='明日再来'), None
+
+    def execute(session, key, *, prepared):
+        assert key == 'flip-card'
+        starts.append(sum(waits))
+        assert len(starts) <= 2
+        return soda.AUTO_RETRY_LATER if len(starts) == 1 else retry_outcome
+
+    monkeypatch.setattr(soda, '_scan_full_auto_task', scan)
+    monkeypatch.setattr(soda, 'auto_run', execute)
+    result = soda.run_full_auto(SimpleNamespace(shop_done_on=None))
+    assert result == (1 if retry_outcome == 1 else 0)
+    assert starts == [0, soda.FULL_AUTO_FLIP_RETRY]
+    assert all(starts[0] < t < starts[1] for key, t in checks if key in {'listen', 'watch'})
+
+
+def test_douyin_reads_unlocking_tier_instead_of_the_first_card():
+    screen = douyin_chest_frame(('连续看视频30天赚65元', .29, .28, .49),
+                               ('188/188', .12, .37, .12), ('228', .28, .37, .06),
+                               ('40/288', .452, .37, .12), ('解锁中', .452, .395, .075),
+                               ('328', .62, .37, .06), task_page=True)
+    assert screen.video_progress() == (40, 288)
+
+
+def test_douyin_recrops_the_active_card_when_the_ocr_merges_adjacent_digits(monkeypatch):
+    screen = douyin_chest_frame(('连续看视频30天赚65元', .29, .28, .49), ('已领', .12, .395, .06),
+                               ('40/2888994', .469, .37, .23), ('解锁中', .452, .395, .075), task_page=True)
+    screen.path = 'screen.png'
+    crops = []
+
+    def numeric_ocr(args):
+        crops.append(args)
+        return {'lines': [{'text': '40/288', 'x': .391, 'y': .359, 'w': .123, 'h': .016}]}
+
+    monkeypatch.setattr(douyin, '_ocr_helper', numeric_ocr)
+    assert screen.video_progress() == (40, 288)
+    mode, _, left, top, width, height = crops[0]
+    assert mode == 'num'
+    assert .36 < float(left) / screen.width < .39
+    assert float(left) + float(width) < .55 * screen.width
+    assert float(top) + float(height) < .40 * screen.height
+
+
+def test_douyin_falls_back_to_task_card_ocr_when_no_fraction_is_in_the_full_image(monkeypatch):
+    screen = douyin_chest_frame(('连续看视频30天赚65元', .29, .28, .49), ('去看视频', .85, .28, .12),
+                               ('188', .12, .37, .06), task_page=True)
+    crops = []
+
+    def read_crop(frame, bounds):
+        crops.append(bounds)
+        return [ocr.Line('38／328', .62, .37, .13, .016), ocr.Line('解锁中', .62, .395, .075, .012)]
+
+    monkeypatch.setattr(ocr, 'read_crop', read_crop)
+    assert screen.video_progress() == (38, 328)
+    assert len(crops) == 1
+
+
+@pytest.mark.parametrize('retry_progress', [False, True])
+def test_douyin_finishes_the_initial_video_tier_without_excess_swipes(monkeypatch, retry_progress):
+    board = SimpleNamespace(video_progress=lambda: (187, 188))
+    button = SimpleNamespace(text='去看视频')
+    feed = SimpleNamespace(rest_reminder=lambda: False, task_page=lambda: False, video_reward=lambda: False,
+                           on_video_feed=lambda: True, popup_suspected=lambda: False, feed_progress=lambda: 188,
+                           lines=[])
+    current = SimpleNamespace(video_progress=lambda: (188, 188))
+    first = SimpleNamespace(video_progress=lambda: None) if retry_progress else board
+    pages = iter([(first, button), (current, button)])
+    swipes = []
+    monkeypatch.setattr(douyin, '_search_task_list', lambda *args, **kwargs: next(pages))
+    monkeypatch.setattr(douyin, 'enter_task', lambda *args, **kwargs: feed)
+    monkeypatch.setattr(douyin, '_task_list_open', lambda page: False)
+    monkeypatch.setattr(douyin, 'reach_task_page', lambda **kwargs: current)
+    monkeypatch.setattr(douyin, 'capture', lambda: board)
+    monkeypatch.setattr(douyin, '_read_task_entry', lambda page, match: (page, button))
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    monkeypatch.setattr(douyin, 'swipe', lambda *args, **kwargs: swipes.append(args))
+    monkeypatch.setattr(douyin.task_log, 'write', lambda *args, **kwargs: None)
+    monkeypatch.setattr(douyin.task_log, 'set_progress', lambda *args, **kwargs: None)
+    assert douyin.finish_video(board, until_complete=True) == (current, True)
+    assert not swipes
+
+
+@pytest.mark.parametrize('completed, expected', [((), [947.5, 1537.5]), (('游戏',), [1537.5])])
+def test_search_clicks_each_safe_keyword_and_skips_protected_categories(monkeypatch, completed, expected):
+    line = kuaishou.Line
+    lines = [line('推荐热词', 120, 630, 110, 30), line('暂无更多热词', 360, 2050, 180, 40)]
+    for title, y in [('游戏', 880), ('银 行 卡', 1170), ('旅行', 1470), ('金融', 1730)]:
+        lines.extend([line(title, 250, y, 150, 30), line('去搜索', 900, y + 45, 110, 45)])
+    app = object.__new__(kuaishou.KuaishouRewards)
+    app.rules = kuaishou.load_rules('kuaishou')
+    app.deadline = 60
+    app.adb = SimpleNamespace(recovery_seconds=0)
+    app._watch_search_ad = lambda previous: kuaishou.SearchAdReceipt(20, frozenset())
+    app._after_search_ad = lambda amount, offer_progress: lines
+    clicked, closed = [], []
+    app.tap_target = lambda bounds, text, **kwargs: clicked.append(kwargs['locate_line'](lines).cy)
+    app._leave_search_page = lambda: closed.append(True)
+    monkeypatch.setattr(kuaishou, 'time', SimpleNamespace(time=lambda: 0))
+    monkeypatch.setattr(kuaishou, 'report_progress', lambda *args, **kwargs: None)
+    assert app._run_search(lines, completed_words=completed) == 'done:已处理 2 个推荐热词'
+    assert clicked == expected and closed == [True]

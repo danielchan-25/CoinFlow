@@ -5,7 +5,10 @@ import os
 import re
 import subprocess
 import time
+from io import BytesIO
 from typing import Callable, Sequence
+
+SCREENSHOT_COMMAND = ("exec-out", "screencap", "-p")
 
 
 class AdbError(RuntimeError):
@@ -16,9 +19,25 @@ class AdbTransportError(AdbError):
     """ADB could not communicate with the selected device."""
 
 
+class AdbScreenshotError(AdbTransportError):
+    """ADB did not return a complete, decodable screenshot."""
+
+
+def _validate_screenshot(png: bytes) -> None:
+    from PIL import Image
+
+    if not png.startswith(b"\x89PNG\r\n\x1a\n") or not png.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82"):
+        raise AdbScreenshotError("ADB 返回的截图不完整")
+    try:
+        with Image.open(BytesIO(png), formats=("PNG",)) as image:
+            image.load()
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
+        raise AdbScreenshotError("ADB 返回的截图无法解码") from error
+
+
 def is_adb_transport_failure(detail: str) -> bool:
     return re.search(
-        r"device(?:\s+['\"][^'\"]+['\"])? (?:offline|unauthorized|not found)"
+        r"device(?:\s+['\"][^'\"]+['\"])? (?:offline|not found)"
         r"|no devices(?:/emulators)? found|(?:transport|connection) (?:error|closed|reset|lost)"
         r"|error: closed\b|(?:connection|operation) timed out",
         detail, re.IGNORECASE,
@@ -68,6 +87,8 @@ class Adb:
             detail = proc.stderr.decode("utf-8", "replace").strip() or proc.stdout.decode("utf-8", "replace").strip()
             failure = AdbTransportError if is_adb_transport_failure(detail) else AdbError
             raise failure(f"{' '.join(command)} 失败：{detail}")
+        if check and args == SCREENSHOT_COMMAND:
+            _validate_screenshot(proc.stdout)
         return proc.stdout
 
     def shell(self, *args: str, check: bool = True) -> bytes:
@@ -108,7 +129,7 @@ class Adb:
         self.shell("input", "keyevent", name)
 
     def screencap(self) -> bytes:
-        return self.run("exec-out", "screencap", "-p", timeout=10)
+        return self.run(*SCREENSHOT_COMMAND, timeout=10)
 
     def foreground(self) -> str:
         return focused_component(self.run("shell", "dumpsys", "window", timeout=10).decode("utf-8", "replace"))

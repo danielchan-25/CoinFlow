@@ -22,6 +22,7 @@ from droidfleet import log
 APP_SODA = "汽水音乐"
 APP_DOUYIN = "抖音极速版"
 APP_KUAISHOU = "快手极速版"
+APP_TOUTIAO = "今日头条"
 
 _COUNTDOWN_THRESHOLD = 30.0
 _COUNTDOWN_INTERVAL = 5.0

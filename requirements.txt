@@ -1,0 +1,7 @@
+Pillow==13.0.0
+winrt-Windows.Foundation>=3,<4; sys_platform == "win32"
+winrt-Windows.Foundation.Collections>=3,<4; sys_platform == "win32"
+winrt-Windows.Globalization>=3,<4; sys_platform == "win32"
+winrt-Windows.Graphics.Imaging>=3,<4; sys_platform == "win32"
+winrt-Windows.Media.Ocr>=3,<4; sys_platform == "win32"
+winrt-Windows.Storage.Streams>=3,<4; sys_platform == "win32"

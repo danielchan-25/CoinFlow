@@ -69,9 +69,10 @@ class RunLog:
         self._logger.propagate = False
         self.context: dict[str, Any] = {}
         config = _config()
-        self.adb_slow_ms = int(config.get("adb_slow_ms", 1500))
-        self.save_screens = bool(config.get("save_screens", True))
-        self.ocr_lines = bool(config.get("ocr_lines", True))
+        threshold = config.get("adb_slow_ms")
+        self.adb_slow_ms = threshold if type(threshold) is int and 100 <= threshold <= 60000 else 1500
+        self.save_screens = config.get("save_screens") is True
+        self.ocr_lines = config.get("ocr_lines") is True
         self.screens_dir: Path | None = None
         self._screen_seq = 0
         self.enabled = bool(config.get("enabled", True))

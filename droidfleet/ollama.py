@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import re
 import shutil
@@ -104,32 +105,39 @@ def ocr_model_settings() -> tuple[str, str] | None:
 
 def _validate_ollama_endpoint(address: str | None, *, key: str = "DROIDFLEET_OLLAMA_URL") -> str:
     error_message = f"{key} 必须是本机或私有局域网 Ollama 的 HTTP(S) 地址"
-    if not address:
+    if not address or re.search(r"[\x00-\x20\x7f{}]", address):
         raise OllamaFailure(error_message)
     try:
         parsed = urlsplit(address)
+        port = parsed.port
     except ValueError as error:
         raise OllamaFailure(error_message) from error
     scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").lower()
     if (scheme not in ("http", "https") or not host or not is_private_ollama_host(host)
             or parsed.username is not None or parsed.password is not None
-            or parsed.query or parsed.fragment):
+            or parsed.query or parsed.fragment or port == 0):
         raise OllamaFailure(error_message)
     return address
 
 
 def ollama_http_response(body: bytes, endpoint: str, *, timeout: float = 90) -> bytes:
+    endpoint = _validate_ollama_endpoint(endpoint)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise OllamaFailure("Ollama 请求超时必须是正数")
     curl = shutil.which("curl") or "/usr/bin/curl"
     try:
         completed = subprocess.run(
             [
-                curl, "--noproxy", "*", "--silent", "--connect-timeout", "2",
+                curl, "--disable", "--globoff", "--noproxy", "*", "--silent", "--connect-timeout", "2",
+                "--max-filesize", str(4 * 1024 * 1024),
                 "--max-time", str(timeout), "--write-out", "\n%{http_code}",
                 "-H", "Content-Type: application/json", "--data-binary", "@-", "--", endpoint,
             ],
-            input=body, capture_output=True,
+            input=body, capture_output=True, timeout=timeout + 2,
         )
+    except subprocess.TimeoutExpired as error:
+        raise OllamaFailure("Ollama 请求进程未在超时后退出", True) from error
     except OSError as error:
         raise OllamaFailure("无法启动本地 Ollama 请求") from error
     status_code = completed.returncode
@@ -160,6 +168,8 @@ def ollama_http_response(body: bytes, endpoint: str, *, timeout: float = 90) -> 
     except ValueError as error:
         raise OllamaFailure("未取得 HTTP 状态码", True) from error
     response = data[:separator]
+    if len(response) > 4 * 1024 * 1024:
+        raise OllamaFailure("Ollama 响应超出大小限制")
 
     api_error: str | None = None
     try:

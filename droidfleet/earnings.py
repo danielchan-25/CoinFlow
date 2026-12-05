@@ -19,6 +19,7 @@ APP_LABELS = {
     "soda": progress.APP_SODA,
     "douyin": progress.APP_DOUYIN,
     "kuaishou": progress.APP_KUAISHOU,
+    "toutiao": progress.APP_TOUTIAO,
 }
 
 _CREATE = """
@@ -88,6 +89,9 @@ def daily_earnings(path: Path, day: date) -> list[SettledEarning]:
         ORDER BY julianday(finished_at) DESC, id
     """
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.15)) as db:
+        schema = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_earnings'")
+        if schema.fetchone() is None:
+            return []
         rows = db.execute(query, (start, end)).fetchall()
     result = []
     for record_id, app, task_key, task, timestamp, delta in rows:

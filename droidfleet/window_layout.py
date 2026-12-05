@@ -4,9 +4,10 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+from typing import Sequence
 
-PREFERRED_CLIENT = (1024, 1024)
-MIN_CLIENT = (430, 460)
+PREFERRED_CLIENT = (1024, 813)
+UNKNOWN_DEVICE_SIZE = (9, 20)
 BASE_DPI = 96
 
 
@@ -59,15 +60,46 @@ class Placement:
 
 
 def initial_bounds(display: Display, frame: tuple[int, int], saved: Placement | None) -> Bounds:
-    if saved is not None:
-        bounds = saved.bounds
-        scale = display.dpi / saved.dpi
-        return Bounds(bounds.x, bounds.y, round(bounds.width * scale),
-                      round(bounds.height * scale)).fit(display.work)
     work = display.work
+    if saved is not None:
+        scale = display.dpi / saved.dpi
+        return Bounds(saved.bounds.x, saved.bounds.y, max(1, round(saved.bounds.width * scale)),
+                      max(1, round(saved.bounds.height * scale))).fit(work)
     width = min(work.width, display.pixels(PREFERRED_CLIENT[0]) + frame[0])
     height = min(work.height, display.pixels(PREFERRED_CLIENT[1]) + frame[1])
     return Bounds(work.x + (work.width - width) // 2, work.y + (work.height - height) // 2, width, height)
+
+
+def projection_size(device: tuple[int, int], available: tuple[int, int]) -> tuple[int, int]:
+    width, height = device
+    scale = min(max(1, available[0]) / width, max(1, available[1]) / height)
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
+def projection_layout(devices: Sequence[tuple[int, int]], available: tuple[int, int], *,
+                      gap: int = 0, caption: int = 0) -> list[Bounds]:
+    """Arrange at most two devices per row, with each image keeping its own aspect ratio."""
+    if not devices:
+        return []
+    width, height = available
+    rows = [devices[index:index + 2] for index in range(0, len(devices), 2)]
+    ratios = [[w / h for w, h in row] for row in rows]
+    image_height = min((height - gap * (len(rows) - 1)) // len(rows) - caption,
+                       *(int((width - gap * (len(row) - 1)) / sum(row)) for row in ratios))
+    if image_height <= 0:
+        return []
+    widths = [[max(1, int(value * image_height)) for value in row] for row in ratios]
+    row_widths = [sum(row) + gap * (len(row) - 1) for row in widths]
+    if max(row_widths) > width:
+        return []
+    tile_height = image_height + caption
+    cells = []
+    for index, (row, row_width) in enumerate(zip(widths, row_widths)):
+        x = (max(row_widths) - row_width) // 2
+        for tile_width in row:
+            cells.append(Bounds(x, index * (tile_height + gap), tile_width, tile_height))
+            x += tile_width + gap
+    return cells
 
 
 class MonitorInfo(ctypes.Structure):

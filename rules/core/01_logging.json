@@ -5,9 +5,9 @@
   "values": {
     "logging.enabled": true,
     "logging.dir": "logs",
-    "logging.ocr_preview": 5,
-    "logging.ocr_lines": true,
-    "logging.save_screens": true,
+    "logging.ocr_preview": 0,
+    "logging.ocr_lines": false,
+    "logging.save_screens": false,
     "logging.adb_slow_ms": 1500
   },
   "schema": {

@@ -12,6 +12,7 @@ from typing import Any, Optional, Sequence
 
 from droidfleet import log as run_log
 from droidfleet import ollama
+from droidfleet import safety
 
 _STRIP = " \t\u3000›>|《》<>»"
 _GLYPH = {"×", "✕", "X", "x", "╳", "‹", "〈", "«", "＜", "←", "↩", "⇦", "巛"}
@@ -29,7 +30,7 @@ class ExitTarget:
 def is_exit_text(text: str) -> bool:
     """是否是安全的离开控件文案（返回/退出/关闭/×/箭头）。"""
     cleaned = text.strip().strip(_STRIP).strip()
-    if not cleaned or ollama.EXIT_RISKY.search(cleaned):
+    if not cleaned or ollama.EXIT_RISKY.search(safety.normalize(cleaned)) or safety.check(cleaned):
         return False
     if cleaned in _GLYPH:
         return True
@@ -74,7 +75,7 @@ def risky_at(lines: Sequence[Any], x: float, y: float, *,
     """点位附近是否存在危险的文案（领奖、支付、下载等）。"""
     for line in lines:
         text = getattr(line, "text", "")
-        if not ollama.EXIT_RISKY.search(text):
+        if not (ollama.EXIT_RISKY.search(safety.normalize(text)) or safety.check(text)):
             continue
         lx = float(getattr(line, "x", 0.0)) * x_scale
         ly = float(getattr(line, "y", 0.0)) * y_scale

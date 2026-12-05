@@ -164,10 +164,35 @@ def helper_output(args: Sequence[str], *, timeout: float) -> bytes:
     return result.stdout
 
 
+def image_size(payload: dict) -> tuple[int, int]:
+    width, height = payload["width"], payload["height"]
+    if any(type(value) is not int or value <= 0 for value in (width, height)):
+        raise ValueError("OCR 图像尺寸无效")
+    return width, height
+
+
+def text_boxes(payload: dict) -> list[tuple[str, tuple[float, float, float, float]]]:
+    items = payload["lines"]
+    if not isinstance(items, list):
+        raise ValueError("OCR 文字区域不是数组")
+    boxes = []
+    for item in items:
+        text, x, y, w, h = (item[key] for key in ("text", "x", "y", "w", "h"))
+        if (not isinstance(text, str) or any(type(value) not in (int, float) for value in (x, y, w, h))
+                or not (0 <= x < x + w <= 1.000001 and 0 <= y < y + h <= 1.000001)):
+            raise ValueError("OCR 文字边界无效")
+        boxes.append((text, (x, y, w, h)))
+    return boxes
+
+
+def _screen_lines(payload: dict) -> list[Line]:
+    return [Line(text, x + w / 2, y + h / 2, w, h) for text, (x, y, w, h) in text_boxes(payload)]
+
+
 def read_crop(screen: Screen, bounds: tuple[int, int, int, int]) -> list[Line]:
     """Read a crop through the local OCR backend, using full-screen coordinates."""
     left, top, right, bottom = bounds
-    if not screen.png or left >= right or top >= bottom:
+    if not screen.png or not (0 <= left < right <= screen.width and 0 <= top < bottom <= screen.height):
         return []
     try:
         with tempfile.TemporaryDirectory(prefix="droidfleet-ocr-") as folder:
@@ -175,10 +200,9 @@ def read_crop(screen: Screen, bounds: tuple[int, int, int, int]) -> list[Line]:
             image.write_bytes(screen.png)
             args = [str(value) for value in (left, top, right - left, bottom - top)]
             data = json.loads(helper_output(["crop", str(image), *args], timeout=6))
-        if (data["width"], data["height"]) != (screen.width, screen.height):
+        if image_size(data) != (screen.width, screen.height):
             return []
-        return [Line(item["text"], item["x"] + item["w"] / 2, item["y"] + item["h"] / 2,
-                     item["w"], item["h"]) for item in data["lines"]]
+        return _screen_lines(data)
     except (AdbError, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         return []
 
@@ -186,30 +210,28 @@ def read_crop(screen: Screen, bounds: tuple[int, int, int, int]) -> list[Line]:
 def capture(adb: Adb) -> Screen:
     started = time.monotonic()
     png = adb.screencap()
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
-        handle.write(png)
-        path = handle.name
     try:
-        data = json.loads(helper_output(["ocr", path], timeout=15))
-        lines = [Line(item["text"], item["x"] + item["w"] / 2, item["y"] + item["h"] / 2,
-                      item["w"], item["h"]) for item in data["lines"]]
-        screen = Screen(png, data["width"], data["height"], lines)
+        with tempfile.TemporaryDirectory(prefix="droidfleet-ocr-") as folder:
+            path = Path(folder) / "screen.png"
+            path.write_bytes(png)
+            data = json.loads(helper_output(["ocr", str(path)], timeout=15))
+        width, height = image_size(data)
+        lines = _screen_lines(data)
+        screen = Screen(png, width, height, lines)
     except subprocess.TimeoutExpired as error:
         raise OcrError("OCR 识别超时", png) from error
     except (AdbError, OSError) as error:
         raise OcrError(f"OCR 失败：{error}", png) from error
     except (ValueError, KeyError, TypeError) as error:
         raise OcrError("OCR 返回无效数据", png) from error
-    finally:
-        Path(path).unlink(missing_ok=True)
     try:
         from droidfleet import log
 
         config = log._config()
-        preview = int(config.get("ocr_preview", 5) or 0)
+        preview = int(config.get("ocr_preview", 0) or 0)
         shot = log.save_screen(png, "ocr")
         extra = {"screen": shot} if shot else {}
-        if config.get("ocr_lines", True):
+        if config.get("ocr_lines", False):
             extra["line_details"] = [{"text": line.text, "x": round(line.x, 4), "y": round(line.y, 4),
                                       "w": round(line.w, 4), "h": round(line.h, 4)} for line in lines]
         log.event(

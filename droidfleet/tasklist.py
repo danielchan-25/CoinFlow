@@ -33,6 +33,7 @@ def rewind(initial: Page, *, read: Callable[[], Page], scroll_up: Callable[[Page
     """Rewind the list and require a top marker after a swipe no longer moves it."""
     current = initial
     previous: Fingerprint = {}
+    previous_page = initial
     stationary = 0
     for attempt in range(max_swipes + 1):
         if not is_list(current):
@@ -41,12 +42,16 @@ def rewind(initial: Page, *, read: Callable[[], Page], scroll_up: Callable[[Page
                 return None
         visible = position(current)
         stationary = stationary + 1 if same_position(previous, visible) else 0
-        if attempt and stationary and at_top(current):
+        same_single_row = (len(visible) == len(previous) == 1 and any(
+            abs(visible[text] - previous[text]) <= .012 for text in visible.keys() & previous.keys()))
+        if attempt and (stationary or same_single_row) and at_top(current) and (
+                stationary or at_top(previous_page)):
             return current
         if stationary >= 2:
             return None
         if attempt < max_swipes:
             previous = visible
+            previous_page = current
             scroll_up(current)
             current = read()
     return None
@@ -66,7 +71,15 @@ def focused_ocr(screen: ocr.Screen) -> ocr.Screen | None:
         groups.append([line for line in ocr.read_crop(screen, bounds) if (line.x >= middle) == bool(index)])
     if not any(groups):
         return None
-    lines = [line for line in screen.lines
-             if not top <= line.y <= bottom or not groups[int(line.x >= middle)]]
-    lines.extend(line for group in groups for line in group)
+    cropped = [line for group in groups for line in group]
+
+    def refined(line: ocr.Line) -> bool:
+        original = re.sub(r"\s+", "", line.text)
+        return top <= line.y <= bottom and any(
+            abs(item.y - line.y) <= .015 and item.max_x > line.min_x and item.min_x < line.max_x
+            and re.sub(r"\s+", "", item.text) in original for item in cropped
+        )
+
+    lines = [line for line in screen.lines if not refined(line)]
+    lines.extend(cropped)
     return ocr.Screen(screen.png, screen.width, screen.height, lines)

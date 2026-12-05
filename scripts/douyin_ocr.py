@@ -12,18 +12,18 @@ probe 返回 {"patches":[<size*size 灰度值>|null,...]}。
 
 后端：
     macOS    -> Vision 框架（经 osascript/JXA，与原实现行为一致）
-    Windows  -> Windows.Media.Ocr（winsdk，使用系统已安装的中文 OCR 引擎）
+    Windows  -> Windows.Media.Ocr（使用系统已安装的中文 OCR 引擎）
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import math
-import os
 import re
 import subprocess
 import sys
-import tempfile
+from functools import lru_cache
+from importlib import import_module
 from pathlib import Path
 
 JXA = r"""
@@ -191,14 +191,25 @@ _engine = None
 _CJK_SPACE = re.compile("(?<=[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef])\\s+|\\s+(?=[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef])")
 
 
+@lru_cache(maxsize=None)
+def _winrt_module(namespace: str):
+    try:
+        return import_module(f"winrt.windows.{namespace}")
+    except ModuleNotFoundError as error:
+        if error.name != "winrt":
+            raise
+        # 兼容已安装 winsdk 的旧版 Windows Python 环境。
+        return import_module(f"winsdk.windows.{namespace}")
+
+
 def _windows_engine():
     """按 zh-Hans -> 用户配置 -> 任意可用顺序挑选 OCR 引擎。"""
     global _engine
     if _engine is not None:
         return _engine
 
-    from winsdk.windows.globalization import Language
-    from winsdk.windows.media.ocr import OcrEngine
+    Language = _winrt_module("globalization").Language
+    OcrEngine = _winrt_module("media.ocr").OcrEngine
 
     for tag in ("zh-Hans-CN", "zh-Hans", "zh-CN"):
         try:
@@ -221,8 +232,8 @@ def _windows_engine():
 
 
 def _to_software_bitmap(image):
-    from winsdk.windows.graphics.imaging import BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap
-    from winsdk.windows.storage.streams import DataWriter
+    imaging = _winrt_module("graphics.imaging")
+    DataWriter = _winrt_module("storage.streams").DataWriter
 
     if image.mode != "RGBA":
         image = image.convert("RGBA")
@@ -230,15 +241,17 @@ def _to_software_bitmap(image):
     writer = DataWriter()
     writer.write_bytes(image.tobytes("raw", "BGRA"))
     buffer = writer.detach_buffer()
-    return SoftwareBitmap.create_copy_from_buffer(
-        buffer, BitmapPixelFormat.BGRA8, width, height, BitmapAlphaMode.PREMULTIPLIED)
+    copy_bitmap = getattr(imaging.SoftwareBitmap, "create_copy_with_alpha_from_buffer",
+                          imaging.SoftwareBitmap.create_copy_from_buffer)
+    return copy_bitmap(
+        buffer, imaging.BitmapPixelFormat.BGRA8, width, height, imaging.BitmapAlphaMode.PREMULTIPLIED)
 
 
 def _wait(operation, timeout: float = 20.0):
-    """阻塞等待 IAsyncOperation（winsdk 的异步对象不接受 await）。"""
+    """阻塞等待 IAsyncOperation，兼容两代 Windows 绑定。"""
     import time
 
-    from winsdk.windows.foundation import AsyncStatus
+    AsyncStatus = _winrt_module("foundation").AsyncStatus
 
     started = time.monotonic()
     while operation.status == AsyncStatus.STARTED:
@@ -320,8 +333,8 @@ def _windows_gray_patch(image, width, height, spec: str, size: int):
 def _windows_number_lines(path: Path, rect: tuple[int, int, int, int] | None, scale: int = 2):
     """用英文引擎专读数字：中文引擎在彩色大号数字上经常整段漏读。"""
     from PIL import Image
-    from winsdk.windows.globalization import Language
-    from winsdk.windows.media.ocr import OcrEngine
+    Language = _winrt_module("globalization").Language
+    OcrEngine = _winrt_module("media.ocr").OcrEngine
 
     with Image.open(path) as source:
         image = source.convert("RGB")
@@ -468,6 +481,9 @@ def run_windows(argv: list[str]) -> int:
 def run(argv: list[str]) -> int:
     if sys.platform == "win32":
         return run_windows(argv)
+    if sys.platform != "darwin":
+        sys.stderr.write("系统 OCR 支持 Windows 和 macOS\n")
+        return 1
     if argv and argv[0] == "num":
         # macOS 的 Vision 引擎直接读裁切区域即可
         argv = ["crop", *argv[1:]]
@@ -487,6 +503,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         return run(args)
+    except ModuleNotFoundError as error:
+        if (error.name or "").split(".")[0] not in {"winrt", "winsdk", "PIL"}:
+            raise
+        sys.stderr.write("缺少 OCR 依赖，请在运行任务的 Python 环境中安装 requirements.txt\n")
+        return 1
     except FileNotFoundError:
         sys.stderr.write("缺少 osascript，OCR 只能在 macOS 上运行\n")
         return 1
