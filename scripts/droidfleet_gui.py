@@ -656,7 +656,8 @@ class ConsoleTask:
 
 SODA_FULL_AUTO = ConsoleTask(
     "全自动",
-    "按开宝箱得金币 → 逛街赚金币 → 看广告赚金币 → 翻卡赢金币的顺序巡检。"
+    "按签到得金币 → 开宝箱得金币 → 逛街赚金币 → 看广告赚金币 → 翻卡赢金币的顺序巡检。"
+    "签到只在「已签到N天 去签到」时执行，当天成功后不再运行。"
     "OCR 确认可开始才执行，每项结算后至少间隔 30 秒。点「停止脚本」结束。",
     "full",
 )
@@ -672,7 +673,7 @@ SODA_TASKS = (
     ConsoleTask("签到得金币", "从福利页打开签到卡，按页面提示完成听歌并核对当天的领奖状态。", "check-in"),
     ConsoleTask("逛街赚金币", "倒计时 5 秒不变时滑动。到底后向上返回，出现奖励后点「开心收下」。", "shop"),
     ConsoleTask("看广告赚金币", "按本轮可得金额处理续看，到账后返回。", "ad"),
-    ConsoleTask("连续看广告赚金币", "观看当前档位并结算，核对后续可得金币。", "video"),
+    ConsoleTask("连续刷视频赚金币", "观看当前档位并结算，核对后续可得金币。", "video"),
     ConsoleTask("看视频赚金币", "领取待领奖励，处理膨胀广告，列表到底后回滚。", "watch"),
     ConsoleTask("翻卡赢金币", "先数未开卡片，逐卡完成要求的广告后收下。", "flip-card"),
     ConsoleTask("开宝箱得金币", "点击可开的宝箱，按金额处理追加奖励。", "chest"),
@@ -693,6 +694,8 @@ KUAISHOU_TASKS = (
 TOUTIAO_TASKS = (
     ConsoleTask("开宝箱得金币", "开启可用宝箱，点击看视频再领，核对倒计时和领取成功。", "chest"),
     ConsoleTask("看广告赚钱", "在看广告赚钱一行点领福利，等右上角确认领取成功。", "ad"),
+    ConsoleTask("看头条赚金币", "先记下「再看多少分钟」，按这个时长滚动并随机打开内容，再回任务核对进度。", "read"),
+    ConsoleTask("搜索得金币", "点「去搜索」后在结果页按右下角倒计时上下滚动，返回后继续，直到完成 30 次。", "search"),
 )
 
 TASK_TABS = (
@@ -702,7 +705,7 @@ TASK_TABS = (
     ("toutiao", "今日头条", "从「赚钱」进入。遇到添加赚钱助手弹窗时关闭。", TOUTIAO_TASKS),
 )
 AUTOMATION_TASKS = {
-    "soda": (SODA_FULL_AUTO, "开宝箱 → 逛街 → 看广告 → 翻卡"),
+    "soda": (SODA_FULL_AUTO, "签到 → 开宝箱 → 逛街 → 看广告 → 翻卡"),
     "douyin": (DOUYIN_FULL_AUTO, "看广告 → 逛街"),
 }
 TASK_COMMANDS = {

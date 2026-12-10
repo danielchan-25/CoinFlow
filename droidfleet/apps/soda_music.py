@@ -35,7 +35,10 @@ RETRY_NAVIGATION = {"去逛街", "返回顶部", "关闭弹窗"}
 TASK_FILTERS = ("all", "repeatable", "wait", "daily", "conditional")
 AI_MODES = ("off", "auto", "on")
 CONTINUOUS_AD_TITLE = r"^连续(?:看广告|刷视频)"
-LEGACY_TASK_NAMES = {"shop": ("逛街", "逛街看广告"), "video": ("连续刷视频",)}
+LEGACY_TASK_NAMES = {
+    "shop": ("逛街", "逛街看广告"),
+    "video": ("连续看广告赚金币", "连续看广告", "连续刷视频"),
+}
 
 
 @dataclass(frozen=True)
@@ -55,7 +58,7 @@ TASKS = {
                "本轮验证可重复，次数从 4 增至 5。下次金额以任务卡为准。"),
     "shop": Task("逛街赚金币", "^逛街赚金币", True, "等待活动倒计时", "逛街页计时、列表边缘和领取弹窗",
                  "持续浏览，滑到底后往回滑。看到「恭喜获取奖励」后点「开心收下」。"),
-    "video": Task("连续看广告赚金币", CONTINUOUS_AD_TITLE + r"(?:[赚賺]|贝兼)金[币市]", True,
+    "video": Task("连续刷视频赚金币", CONTINUOUS_AD_TITLE + r"(?:[赚賺]|贝兼)金[币市]", True,
                   "观看计时与轮间冷却", "广告流、计奖浮标和续看结算",
                   "实测有「赚钱中」「已暂停」和约 5 分钟冷却。入口开放时才继续。",
                   waits_between_attempts=True),
@@ -1046,7 +1049,7 @@ class Session:
 # ------------------------------------------------------------------ 自动执行
 
 AUTO_ORDER = ("check-in", "listen", "ad", "video", "watch", "flip-card", "chest", "shop")
-FULL_AUTO_ORDER = ("chest", "shop", "ad", "flip-card")
+FULL_AUTO_ORDER = ("check-in", "chest", "shop", "ad", "flip-card")
 FULL_AUTO_COMPLETION_TASKS = ("chest", "shop", "ad", "listen", "watch")
 FULL_AUTO_LABEL = "全自动"
 FULL_AUTO_TASK_GAP = 31
@@ -1132,9 +1135,14 @@ def _ad_close_control(screen: Screen) -> Line | None:
         if line.text.strip() in ("×", "x", "X", "✕"):
             return line
         if re.fullmatch(r"(?:(?:已)?(?:获得|领取)奖励|继续观看)\s*[×xX✕]", line.text.strip()):
-            # 文案与右端关闭图标可能被合并，只使用图标区域。
-            left = max(line.min_x, line.max_x - line.h * screen.height / screen.width)
-            return Line("×", (left + line.max_x) / 2, line.y, line.max_x - left, line.h)
+            # 文案和右端关闭图标常被合成一行。识别框有时会伸进屏幕右缘空白，
+            # 点在空白处关不掉结束页，所以落点只留图标宽度并离开右缘。
+            glyph = min(line.h * screen.height / screen.width, 24 / screen.width)
+            right = min(line.max_x, 1 - 84 / screen.width)
+            left = max(line.min_x, right - glyph)
+            if right - left < 12 / screen.width:
+                continue
+            return Line("×", (left + right) / 2, line.y, right - left, line.h)
     return None
 
 
@@ -1389,6 +1397,12 @@ def _full_auto_availability(row: FortuneRow, key: str) -> TaskAvailability:
         )), "") or next((text for text in controls if re.fullmatch(DAILY_DONE_RE, text)), "")
     elif key == "ad" and "已完成" in controls:
         done_text = "已完成"
+    elif key == "check-in":
+        done_text = next((text for text in (*subtitles, *controls)
+                          if re.search(r"今日已签到|今日已领取|明天继续签到|明日再来", text)), "")
+        streak = any(re.search(r"已签到\s*\d{1,3}\s*天", text) for text in (*subtitles, row.anchor.text))
+        if not done_text and streak and row.button is not None and row.button.text.strip() == "去签到":
+            return TaskAvailability(row.button)
     elif key in {"listen", "watch"} and row.button is None:
         pending_tier = any(line.text.strip() == "待领取" for line in _tier_row(
             row.screen, "听歌" if key == "listen" else "看视频",
@@ -1402,7 +1416,7 @@ def _full_auto_availability(row: FortuneRow, key: str) -> TaskAvailability:
     if count == SHOP_DAILY_LIMIT or done_text:
         return TaskAvailability(daily_done=True, shop_count=count,
                                 done_text=done_text or f"已完成 {SHOP_DAILY_LIMIT}/{SHOP_DAILY_LIMIT} 次")
-    if row.button is not None:
+    if row.button is not None and key != "check-in":
         return TaskAvailability(row.button, shop_count=count)
     timers = [wait_seconds(line.text.strip()) for line in nearby
               if 0.65 <= line.x <= 0.97 and line.y <= min(0.80, row.anchor.y + 0.035)
@@ -1718,6 +1732,8 @@ def _wait_for_coin_ad(session_obj: Session, screen: Screen | None, *, feed: bool
     timer_seen = False
     initial_live = screen is not None and (_ad_live_page(screen) or _ad_live_recommendation_exit(screen) is not None)
     close_sent = False
+    close_attempts = 0
+    end_card_back_sent = False
     live_close_sent = False
     live_back_sent = False
     live_recommendation_exit_sent = False
@@ -1922,11 +1938,21 @@ def _wait_for_coin_ad(session_obj: Session, screen: Screen | None, *, feed: bool
         finished = any(line.y <= 0.16 and line.x >= 0.60 and re.fullmatch(
             r"(?:继续观看|(?:已)?(?:获得|领取)奖励)\s*[×xX✕]?", line.text.strip()
         ) for line in current.lines)
-        if ad_page and not close_sent and (finished or timer_seen and close is not None):
+        if ad_page and (finished or (timer_seen and close is not None)):
             control = close or ocr.find(current, r"^继续观看$", (0.65, 0.94), (0.02, 0.13))
-            if control is not None:
+            # 结束页的关闭点过一次后页面还在，再点当前图标；仍关不掉才返回。
+            retry_end_card = finished and close is not None and close_attempts < 2
+            if control is not None and (not close_sent or retry_end_card):
                 session_obj.tap_line(control, current)
                 close_sent = True
+                close_attempts += 1
+                time.sleep(1.2)
+                continue
+            if finished and close_sent and not end_card_back_sent:
+                session_obj.check_foreground()
+                session_obj.adb.key("KEYCODE_BACK")
+                end_card_back_sent = True
+                report("ad.end.back", "关闭按钮仍在，返回广告结算")
                 time.sleep(1.2)
                 continue
         if not ad_seen and _task_time(session_obj) >= transition_deadline:
@@ -1967,6 +1993,39 @@ def _tier_row(screen: Screen, title: str) -> list[Line]:
             if anchor.y + 0.045 <= line.y <= anchor.y + 0.16 and line.y < following]
 
 
+TASK_CARD_AD_RE = re.compile(
+    r"^(?:看视频|看广告|连续看广告|连续刷视频)(?:[赚賺]|贝兼|得)?金[币市]$"
+)
+
+
+def _select_reward_ad(ads: Sequence[Line]) -> Line | None:
+    """从弹窗按钮里去掉福利列表标题和同一按钮的残缺识别。仍无法区分时返回 None。"""
+    if not ads:
+        return None
+    titles = [line for line in ads if TASK_CARD_AD_RE.fullmatch(re.sub(r"\s+", "", line.text))]
+    pool = [line for line in ads if line not in titles] or list(ads)
+    if len(pool) == 1:
+        return pool[0]
+    compact = [(line, re.sub(r"\s+", "", line.text)) for line in pool]
+    longer = [line for line, text in compact
+              if not any(text != other and text in other for _, other in compact)]
+    pool = longer or pool
+    if len(pool) == 1:
+        return pool[0]
+    priced = [line for line in pool if _ad_button_coins(line) is not None]
+    if len(priced) == 1:
+        return priced[0]
+    if priced:
+        best = max(_ad_button_coins(line) or 0 for line in priced)
+        winners = [line for line in priced if _ad_button_coins(line) == best]
+        if len(winners) == 1:
+            return winners[0]
+        pool = winners
+    if max(line.y for line in pool) - min(line.y for line in pool) <= 0.08:
+        return max(pool, key=lambda line: line.y)
+    return None
+
+
 def _reward_controls(screen: Screen, pattern: re.Pattern[str]) -> list[Line]:
     return [line for line in screen.lines
             if 0.25 <= line.x <= 0.75 and 0.46 <= line.y <= 0.77 and pattern.match(line.text.strip())]
@@ -1977,9 +2036,17 @@ def _reward_control(screen: Screen, pattern: re.Pattern[str]) -> Line | None:
     return hits[0] if len(hits) == 1 else None
 
 
+def _listen_tier_amount(status: Line, row: Sequence[Line]) -> Line | None:
+    matches = [line for line in row if re.fullmatch(r"[1-9][0-9]{1,3}", line.text.strip())
+               and abs(line.x - status.x) < 0.025
+               and 0.012 <= line.y - status.y <= 0.070
+               and status.max_y < line.min_y
+               and max(status.min_x, line.min_x) < min(status.max_x, line.max_x)]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _listen_scroll_tiles(screen: Screen) -> list[tuple[Line, Line]]:
     row = _tier_row(screen, "听歌")
-    amounts = [line for line in row if re.fullmatch(r"[1-9][0-9]{1,3}", line.text.strip())]
     tiles = []
     for status in row:
         # 最右侧 30 分钟大卡固定在列表之外，横滑的两端都必须落在它左侧。
@@ -1987,13 +2054,8 @@ def _listen_scroll_tiles(screen: Screen) -> list[tuple[Line, Line]]:
             r"待领取|已领取|\d{1,3}(?:秒|分钟)", status.text.strip()
         ):
             continue
-        matches = [amount for amount in amounts
-                   if abs(amount.x - status.x) < 0.025
-                   and 0.012 <= amount.y - status.y <= 0.070
-                   and status.max_y < amount.min_y
-                   and max(status.min_x, amount.min_x) < min(status.max_x, amount.max_x)]
-        if len(matches) == 1:
-            tiles.append((status, matches[0]))
+        if (amount := _listen_tier_amount(status, row)) is not None:
+            tiles.append((status, amount))
     return sorted(tiles, key=lambda tile: tile[0].x)
 
 
@@ -2108,13 +2170,18 @@ def _finish_listen_reward(session_obj: Session, screen: Screen) -> tuple[Screen,
                 claim = _reward_control(screen, HAPPY_CLAIM_RE)
             elif _reward_task(screen) == "listen":
                 current_ads = _reward_controls(screen, REWARD_AD_RE)
-                if len(current_ads) > 1:
-                    raise UnresolvedScreen("听歌奖励广告按钮不唯一")
-                claims = _reward_controls(screen, CLAIM_RE)
-                ad = current_ads[0] if current_ads else None
-                controls = (ad.text if ad is not None else None, tuple(line.text for line in claims))
+                ad = _select_reward_ad(current_ads)
+                if current_ads and ad is None:
+                    if previous_controls == ("ambiguous",):
+                        raise UnresolvedScreen("听歌奖励广告按钮不唯一")
+                    previous_controls = ("ambiguous",)
+                    claims = []
+                    controls = None
+                else:
+                    claims = _reward_controls(screen, CLAIM_RE)
+                    controls = (ad.text if ad is not None else None, tuple(line.text for line in claims))
                 claim = None
-                if controls == previous_controls:
+                if controls is not None and controls == previous_controls:
                     amount = _ad_button_coins(ad) if ad is not None else None
                     if ad is not None and (amount is None or amount >= MIN_AD_OFFER_COINS):
                         if not watched:
@@ -2128,7 +2195,8 @@ def _finish_listen_reward(session_obj: Session, screen: Screen) -> tuple[Screen,
                         if ad is not None:
                             claims = _claims_below(ad, claims)
                         claim = claims[0] if len(claims) == 1 else None
-                previous_controls = controls
+                if controls is not None:
+                    previous_controls = controls
             elif watched and _reward_task(screen) is None:
                 claim = _reward_control(screen, HAPPY_CLAIM_RE)
             else:
@@ -2154,18 +2222,63 @@ def _pending_listen_tiers(screen: Screen) -> list[Line]:
     return [line for line in _tier_row(screen, "听歌") if line.text.strip() == "待领取"]
 
 
-def _confirm_listen_tier(session_obj: Session, screen: Screen, tile: Line, pending_before: int) -> Screen:
+def _listen_pending_coins(screen: Screen) -> int | None:
+    anchor = _tier_anchor(screen, "听歌")
+    if anchor is None:
+        return None
+    totals = {int(re.sub(r"[,，]", "", match[1])) for line in screen.lines
+              if line.x < 0.65 and 0.012 <= line.y - anchor.y <= 0.048
+              if (match := re.match(r"^还有\s*(\d[\d,，]*)\s*金[币市]\s*待领取", line.text.strip()))}
+    return next(iter(totals)) if len(totals) == 1 else None
+
+
+def _same_pending_listen_tier(current: Line, original: Line, amount: Line | None, row: Sequence[Line]) -> bool:
+    if abs(current.x - original.x) >= 0.025 or abs(current.y - original.y) >= 0.025:
+        return False
+    current_amount = _listen_tier_amount(current, row)
+    return amount is None or current_amount is None or current_amount.text.strip() == amount.text.strip()
+
+
+def _confirm_listen_tier(session_obj: Session, screen: Screen, original: Screen, tile: Line, *,
+                         before: int | None, receipt_amount: int | None) -> tuple[Screen, int | None, bool]:
+    amount = _listen_tier_amount(tile, _tier_row(original, "听歌"))
+    pending_before = _listen_pending_coins(original)
     for attempt in range(5):
         if _listen_board(screen):
+            row = _tier_row(screen, "听歌")
             pending = _pending_listen_tiers(screen)
-            old_position = any(abs(line.x - tile.x) < 0.025 and abs(line.y - tile.y) < 0.025
-                               for line in pending)
-            if len(pending) < pending_before or not old_position:
-                return screen
+            if not any(_same_pending_listen_tier(line, tile, amount, row) for line in pending):
+                return screen, coins_on(screen, retry_numbers=True), False
+            if attempt == 4:
+                after = coins_on(screen, retry_numbers=True)
+                pending_after = _listen_pending_coins(screen)
+                if (receipt_amount is not None or (before is not None and after is not None and after > before)
+                        or (pending_before is not None and pending_after is not None and pending_after < pending_before)):
+                    report("listen.tier.refresh", "已确认本档结算，原位置尚未刷新，继续检查其它档位")
+                    return screen, after, True
         if attempt < 4:
             time.sleep(0.65)
             screen = session_obj.capture_in_app()
     raise UnresolvedScreen("领奖后原听歌档位的状态未更新")
+
+
+def _recheck_listen_tiers(session_obj: Session, screen: Screen, previous_total: int | None
+                          ) -> tuple[Screen, int] | None:
+    if previous_total is None:
+        return None
+    for attempt in range(3):
+        if _listen_board(screen):
+            remaining = _listen_pending_coins(screen)
+            if remaining is not None and remaining < previous_total:
+                row = _tier_row(screen, "听歌")
+                amounts = [_listen_tier_amount(line, row) for line in _pending_listen_tiers(screen)]
+                if all(amount is not None for amount in amounts) and sum(
+                        int(amount.text) for amount in amounts if amount is not None) == remaining:
+                    return screen, remaining
+        if attempt < 2:
+            time.sleep(0.65)
+            screen = session_obj.capture_in_app()
+    return None
 
 
 CHECK_IN_CARD_RE = r"^签到\s*\d{1,2}\s*天\s*(?:可)?领(?:取)?\s*\d{1,7}\s*金[币市]"
@@ -2187,9 +2300,17 @@ def _check_in_board_done(row: FortuneRow) -> bool:
 
 
 def _check_in_finish(session_obj: Session, card: Screen, before: int | None) -> str:
-    expand = _reward_control(card, EXPAND_RE)
+    expand = claims = None
+    for attempt in range(4):
+        expand = _reward_control(card, EXPAND_RE)
+        claims = _reward_controls(card, CLAIM_RE)
+        tomorrow = ocr.find(card, CHECK_IN_NEXT_RE + "|" + CHECK_IN_DONE_RE, (0.23, 0.74), (0.25, 0.64))
+        if expand is not None or claims or tomorrow is not None or not _check_in_card(card):
+            break
+        if attempt < 3:
+            time.sleep(0.6)
+            card = session_obj.capture_in_app()
     pending = ocr.find(card, r"^签到奖励$", (0.33, 0.66), (0.45, 0.56)) is not None
-    claims = _reward_controls(card, CLAIM_RE)
     if pending and expand is None and not claims:
         raise UnconfirmedAd("签到奖励已出现，未核实领奖按钮或膨胀广告金额")
     if expand is not None or claims:
@@ -2239,7 +2360,11 @@ def _check_in_listen(session_obj: Session, screen: Screen, button: Line, remaini
 
 
 def _task_check_in(session_obj: Session, *, initial: Screen | None = None) -> str:
-    screen = initial if initial is not None else _start_fortune_task(session_obj)
+    screen = initial if initial is not None else session_obj.capture_in_app()
+    if _check_in_card(screen):
+        return _check_in_finish(session_obj, screen, coins_on(screen, retry_numbers=True))
+    if initial is None:
+        screen = _start_fortune_task(session_obj)
     before = coins_on(screen, retry_numbers=True)
     previous: tuple[int, int] | None = None
     unchanged = 0
@@ -2285,15 +2410,26 @@ def _task_check_in(session_obj: Session, *, initial: Screen | None = None) -> st
     raise UnconfirmedAd("多次核对后仍未能确认签到完成")
 
 
+def _listen_resume_screen(screen: Screen) -> bool:
+    """听歌任务可以直接接着当前画面，不必先退回福利页。"""
+    return (_ad_session_screen(screen) or _reward_task(screen) == "listen"
+            or _cumulative_reward(screen) or _listen_board(screen))
+
+
 def _task_listen(session_obj: Session) -> str:
     screen = session_obj.capture_in_app()
     total = 0
+    if (_ad_session_screen(screen) and _reward_task(screen) is None
+            and not _cumulative_reward(screen)):
+        report("listen.ad.resume", "听歌广告尚未结算，先关闭当前广告")
+        _watch_ad(session_obj, initial=screen, return_to_reward=True)
+        screen = session_obj.capture_in_app()
     if _reward_task(screen) == "listen" or _cumulative_reward(screen):
         total = int(_reward_task(screen) == "listen")
         screen, receipt_amount = _finish_listen_reward(session_obj, screen)
         if total:
             progress.coin_event(TASKS["listen"].name, receipt_amount)
-    else:
+    elif not _listen_board(screen):
         if not _ensure_fortune(session_obj):
             return "未确认福利中心，未点击档位"
         found = _locate_entry(session_obj, "listen", row_only=True)
@@ -2303,9 +2439,23 @@ def _task_listen(session_obj: Session) -> str:
     # 先向右查看后面的档位，再回看左侧可能被手动移出画面的档位。
     scans = iter((True, True, True, False, False, False))
     stopped: set[bool] = set()
+    sweep_total = _listen_pending_coins(screen)
+    settled_slots: list[tuple[Line, Line | None]] = []
     while True:
-        pending = _pending_listen_tiers(screen) if _listen_board(screen) else []
+        visible = _pending_listen_tiers(screen) if _listen_board(screen) else []
+        row = _tier_row(screen, "听歌")
+        pending = [line for line in visible if not any(_same_pending_listen_tier(line, tile, amount, row)
+                                                      for tile, amount in settled_slots)]
         if not pending:
+            if visible:
+                refreshed = _recheck_listen_tiers(session_obj, screen, sweep_total)
+                if refreshed is None:
+                    return f"共领取 {total} 个听歌档位，已结算档位的界面仍待刷新"
+                screen, sweep_total = refreshed
+                settled_slots.clear()
+                report("listen.tiers.refreshed", "待领取总额与卡片金额已核对，继续领取剩余档位",
+                       pending_coins=sweep_total)
+                continue
             direction = next((way for way in scans if way not in stopped), None)
             if direction is None:
                 break
@@ -2318,7 +2468,8 @@ def _task_listen(session_obj: Session) -> str:
         if total >= 12:
             raise UnresolvedScreen("本次已处理 12 个档位，仍有待领取档位")
         tile = pending[0]
-        before = coins_on(screen)
+        original = screen
+        before = coins_on(screen, retry_numbers=True)
         session_obj.tap_line(tile, screen)
         for _ in range(4):
             screen = session_obj.capture_in_app()
@@ -2326,9 +2477,11 @@ def _task_listen(session_obj: Session) -> str:
                 break
             time.sleep(0.7)
         screen, receipt_amount = _finish_listen_reward(session_obj, screen)
-        screen = _confirm_listen_tier(session_obj, screen, tile, len(pending))
+        screen, after, stale_slot = _confirm_listen_tier(session_obj, screen, original, tile,
+                                                       before=before, receipt_amount=receipt_amount)
+        if stale_slot:
+            settled_slots.append((tile, _listen_tier_amount(tile, row)))
         total += 1
-        after = coins_on(screen)
         earned = receipt_amount if receipt_amount is not None else (
             after - before if after is not None and before is not None else None)
         progress.coin_event(TASKS["listen"].name, earned)
@@ -3128,15 +3281,26 @@ def auto_run(session_obj: Session, key: str, *, new_round: bool = False,
             ledger_started = False
             connection_lost = False
             try:
-                top = _start_fortune_task(session_obj) if prepared is None else prepared[0]
+                if prepared is not None:
+                    top = prepared[0]
+                else:
+                    current = session_obj.capture_in_app()
+                    # 听歌广告或已打开的签到卡要交给对应任务，不能在这里按返回。
+                    if item == "listen" and _listen_resume_screen(current):
+                        top = current
+                    elif item == "check-in" and _check_in_card(current):
+                        top = current
+                    else:
+                        top = _start_fortune_task(session_obj)
                 before = coins_on(top, retry_numbers=True)
                 earning = earnings.start("soda", name, before, task_key=item, serial=session_obj.adb.serial)
                 if new_round:
                     ledger_started = _round_begin(session_obj, name, "自动执行", coins=before) == 0
-                if prepared is not None:
+                if item in {"watch", "check-in"}:
+                    initial = prepared[1][0] if prepared is not None else top
+                    note = AUTO_TASKS[item](session_obj, initial=initial)
+                elif prepared is not None:
                     note = AUTO_TASKS[item](session_obj, entry=prepared[1])
-                elif item in {"watch", "check-in"}:
-                    note = AUTO_TASKS[item](session_obj, initial=top)
                 else:
                     note = AUTO_TASKS[item](session_obj)
                 status = "complete"
@@ -3219,7 +3383,7 @@ def run_full_auto(session_obj: Session) -> int:
         return True
 
     set_task(FULL_AUTO_LABEL)
-    report("full.start", "按开宝箱、逛街、看广告、翻卡的顺序巡检，使用当前配置的 OCR")
+    report("full.start", "按签到、开宝箱、逛街、看广告、翻卡的顺序巡检，使用当前配置的 OCR")
     try:
         while True:
             if (today := datetime.now().date()) != day:
@@ -3278,6 +3442,7 @@ def run_full_auto(session_obj: Session) -> int:
                         return 1
                     if key == "flip-card":
                         flip_entry_failures = 0
+                    if key in {"flip-card", "check-in"}:
                         daily_done.add(key)
                     check_at[key] = next_start_at
                     continue

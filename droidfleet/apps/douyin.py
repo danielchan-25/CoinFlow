@@ -753,7 +753,15 @@ class Screen:
         )
 
     def reward_rejected(self) -> bool:
-        return any(matches(line.text, "金币[溜滑流]走") for line in self.lines)
+        # 只认弹窗中的短提示。广告正文里的「金币溜走」不能当成结算失败。
+        return any(
+            0.22 <= line.x <= 0.78 and 0.28 <= line.y <= 0.72
+            and re.fullmatch(
+                r".{0,4}金币[溜滑流]走了?.{0,4}",
+                re.sub(r"[\s，,。.!！？?~～]", "", line.text),
+            )
+            for line in self.lines
+        )
 
     def shop_seconds(self) -> Optional[int]:
         if self.task_page():
@@ -773,8 +781,13 @@ class Screen:
             return None
 
     def shopping_header(self) -> bool:
+        # 页眉艺术字常被读成「金市」「贝兼」。只认顶部标题，避免广告正文误判。
         return any(
-            line.text == "逛街得金币" and 0.30 <= line.x <= 0.70 and 0.07 <= line.y <= 0.24
+            0.30 <= line.x <= 0.70 and 0.07 <= line.y <= 0.24
+            and re.match(
+                r"^逛街(?:得|赚)?金[币市]",
+                re.sub(r"\s+", "", line.text).replace("贝兼", "得").replace("賺", "赚"),
+            )
             for line in self.lines
         )
 
@@ -1404,11 +1417,16 @@ def enter_task(page: Screen, kind: TaskKind, until: Callable[[Screen], bool], *,
             raise
         tap_text(again, fresh)
     current, outcome = observe_tap(human_profile(), capture, classify, deadline=deadline)
-    if outcome == "unchanged" and (deadline is None or time.monotonic() < deadline):
+    if outcome != "success" and current.task_page() and (deadline is None or time.monotonic() < deadline):
         fresh = _task_button(current, kind)
         if fresh is not None:
-            run_log.event("tap.retry", text=fresh.text, reason="task_page_unchanged")
-            tap(fresh, current, quick=True, deadline=deadline, locate=locate)
+            # 列表轻微滚动会让按钮坐标变化，结果既不是成功也不是原位未动。
+            reason = "task_page_unchanged" if outcome == "unchanged" else "task_page_still_open"
+            run_log.event("tap.retry", text=fresh.text, reason=reason)
+            if outcome == "unchanged":
+                tap(fresh, current, quick=True, deadline=deadline, locate=locate)
+            else:
+                tap_text(fresh, current)
             current, outcome = observe_tap(human_profile(), capture, classify, deadline=deadline)
     run_log.event("tap.result", text=target.text, outcome=outcome)
     return current
@@ -1759,11 +1777,29 @@ def finish_shopping(initial: Screen, *, entry_page: tuple[Screen, ScreenText] | 
         raise DailyTaskSkipped("逛街任务仍在冷却，页面显示稍后可浏览")
     before = page.shopping_progress()
     balance = page.balance()
-    screen = enter_task(page, kind, lambda item: item.shopping_header() or item.read_shopping_badge() is not None)
-    return _settle_shopping_visit(screen, before=before, balance=balance)
+
+    def opened(item: Screen) -> bool:
+        return item.shopping_header() or item.read_shopping_badge() is not None or item.shopping_done_panel()
+
+    def reenter() -> tuple[Screen, bool]:
+        task_log.write("按页面提示重新进入逛街", warning=True)
+        current = reach_task_page(prepare_task=True)
+        found, button = _search_reward_entry(current, kind, quiet=True)
+        if button is None:
+            return found, False
+        return enter_task(found, kind, opened), True
+
+    screen = enter_task(page, kind, opened)
+    return _settle_shopping_visit(screen, before=before, balance=balance, reenter=reenter)
 
 
-def _settle_shopping_visit(screen: Screen, *, before: int | None, balance: int | None) -> Screen:
+def _settle_shopping_visit(
+    screen: Screen,
+    *,
+    before: int | None,
+    balance: int | None,
+    reenter: Callable[[], tuple[Screen, bool]] | None = None,
+) -> Screen:
     deadline = time.monotonic() + 190
     last_valid = last_change = last_swipe = time.monotonic()
     last_timer = None
@@ -1774,6 +1810,7 @@ def _settle_shopping_visit(screen: Screen, *, before: int | None, balance: int |
     panel_done = receipt_claimed = False
     interruption_seen = False
     settlement_network_error = False
+    reenter_attempted = False
     network_error_message = "逛街倒计时结束时抖音提示网络错误，未确认金币到账"
     with progress.ad_countdown(progress.APP_DOUYIN, task_log.label, 190) as observe:
         while time.monotonic() < deadline:
@@ -1801,6 +1838,19 @@ def _settle_shopping_visit(screen: Screen, *, before: int | None, balance: int |
                     and not settlement_network_error):
                 settlement_network_error = True
                 task_log.write("抖音提示网络错误，继续核对逛街奖励", warning=True)
+                if reenter is not None:
+                    screen, entered = reenter()
+                    reenter = None
+                    reenter_attempted = True
+                    if entered:
+                        last_timer = None
+                        zero_since = None
+                        badge_opened = False
+                        settlement_network_error = False
+                        interruption_seen = False
+                        last_valid = last_change = last_swipe = time.monotonic()
+                        continue
+                    break
             interrupted = seconds is None and (screen.reward_rejected()
                                                 or screen.network_error() and not settlement_network_error)
             if interrupted and interruption_seen:
@@ -1872,6 +1922,10 @@ def _settle_shopping_visit(screen: Screen, *, before: int | None, balance: int |
             time.sleep(0.8)
             screen = capture()
         if not settled(screen):
+            if panel_done or reenter_attempted:
+                task_log.write("逛街页面曾提示网络错误，余额未增加，未确认到账", warning=True)
+                screen._reward_unconfirmed = True
+                return screen
             raise RunError(network_error_message)
     elif not (panel_done or receipt_claimed):
         screen = wait_for("核对逛街任务到账", 10, until=settled)
@@ -3738,6 +3792,20 @@ def _chest_ad_followup(screen: Screen, *, settled: bool) -> ScreenText | None:
     return None
 
 
+def _return_after_slipped_reward(screen: Screen) -> Screen:
+    """金币溜走是已知结算提示。回到赚钱任务，用余额判断是否到账。"""
+    task_log.write("抖音提示金币溜走了，返回赚钱任务核对余额", warning=True)
+    page = reach_task_page(prepare_task=True)
+    page._reward_unconfirmed = True
+    return page
+
+
+def _confirm_ad_credit(status: str, *, slipped: bool, before: int | None, after: int | None) -> str:
+    if status == "complete" and slipped and not (before is not None and after is not None and after > before):
+        return "unconfirmed"
+    return status
+
+
 def _watch_ad_rewards(screen: Screen, *, return_to_video_tier: bool = False, return_to_chest: bool = False) -> Screen:
     step_timeout = 120
     deadline = time.monotonic() + step_timeout
@@ -3748,6 +3816,7 @@ def _watch_ad_rewards(screen: Screen, *, return_to_video_tier: bool = False, ret
     declined = False
     seen_ad = False
     live_attempts = 0
+    slip_seen = False
     with progress.ad_countdown(progress.APP_DOUYIN, task_log.label, step_timeout) as observe:
         while time.monotonic() < deadline:
             now = time.monotonic()
@@ -3758,9 +3827,16 @@ def _watch_ad_rewards(screen: Screen, *, return_to_video_tier: bool = False, ret
                 if return_to_video_tier or return_to_chest or _task_list_open(after):
                     return after
                 return reach_task_page(prepare_task=True)
-            if screen.reward_rejected():
-                raise UnresolvedScreen("广告页面提示金币未领取")
             offer = _ad_offer_present(screen) or chest_followup is not None
+            slip = screen.reward_rejected() and screen.ad_seconds() is None and not offer
+            if slip:
+                if return_to_chest or return_to_video_tier:
+                    raise UnresolvedScreen("广告页面提示金币未领取")
+                if slip_seen:
+                    return _return_after_slipped_reward(screen)
+                slip_seen = True
+            else:
+                slip_seen = False
             live = _ad_live_room(screen)
             seen_ad = seen_ad or offer or live or screen.ad_badge() is not None
             if return_to_video_tier and seen_ad and screen.video_reward() and not awaiting_new and not offer:
@@ -3951,6 +4027,7 @@ def run_task(key: str, *, prepared: tuple[Screen, Screen, ScreenText] | None = N
     ending_page = None
     ok = True
     status = "interrupted"
+    slipped = False
     try:
         screen = (prepared[0] if prepared is not None else
                   _top_task_list(reach_task_page(ignore_rest_reminder=key == "video", prepare_task=True,
@@ -3961,12 +4038,14 @@ def run_task(key: str, *, prepared: tuple[Screen, Screen, ScreenText] | None = N
         if key == "ad":
             task_log.begin(TaskKind.ad)
             ending_page = _run_ad(screen, entry_page=entry_page)
+            slipped = bool(getattr(ending_page, "_reward_unconfirmed", False))
         elif key == "video":
             task_log.begin(TaskKind.video)
             ending_page, ok = finish_video(screen, until_complete=True)
         elif key == "shop":
             task_log.begin(TaskKind.shop)
             ending_page = finish_shopping(screen, entry_page=entry_page)
+            slipped = bool(getattr(ending_page, "_reward_unconfirmed", False))
         elif key == "target-video":
             ending_page = _run_target_video_keepalive(screen)
         elif key in GENERIC_DAILY:
@@ -4018,6 +4097,7 @@ def run_task(key: str, *, prepared: tuple[Screen, Screen, ScreenText] | None = N
                 status = "interrupted"
                 raise
             finally:
+                status = _confirm_ad_credit(status, slipped=slipped, before=before, after=after)
                 attempt.finish(after, status)
     return ok
 

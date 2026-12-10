@@ -38,7 +38,9 @@ def test_toutiao_console_buttons_dispatch_distinct_tasks():
     for task in gui.TOUTIAO_TASKS:
         gui.App._select_task(console, 'toutiao', '今日头条', task)
     assert commands == [(('toutiao_rewards.py', '--task', 'chest'), '今日头条·开宝箱得金币'),
-                        (('toutiao_rewards.py', '--task', 'ad'), '今日头条·看广告赚钱')]
+                        (('toutiao_rewards.py', '--task', 'ad'), '今日头条·看广告赚钱'),
+                        (('toutiao_rewards.py', '--task', 'read'), '今日头条·看头条赚金币'),
+                        (('toutiao_rewards.py', '--task', 'search'), '今日头条·搜索得金币')]
     assert gui.SCRIPT_APPS['toutiao_rewards.py'] == 'toutiao'
 
 
