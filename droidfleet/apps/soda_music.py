@@ -122,6 +122,10 @@ class CheckInUnavailable(Exception):
     """福利列表当前没有可执行的签到任务。"""
 
 
+class TierNotReady(Exception):
+    """听歌或看视频这一轮没有可完成的档位，全自动应切换下一项。"""
+
+
 def _read_ocr_png(png: bytes, size: tuple[int, int], command: str, *coordinates: int) -> list[dict]:
     try:
         with tempfile.TemporaryDirectory(prefix="droidfleet-ocr-") as folder:
@@ -610,6 +614,10 @@ class FullAutoConnectionLost(RuntimeError):
     """A task has exhausted its ADB recovery window."""
 
 
+class InputUnconfirmed(AdbError):
+    """点击或滑动发出时连接已断，恢复后不重放这次输入。"""
+
+
 class FullAutoAdb(Adb):
     RETRY_DELAY = 5
     RECOVERY_LIMIT = 60
@@ -631,7 +639,14 @@ class FullAutoAdb(Adb):
     def run(self, *args: str, check: bool = True, timeout: float = 90) -> bytes:
         operation = self.RETRYABLE_QUERIES.get(args) if check else None
         if operation is None:
-            return super().run(*args, check=check, timeout=timeout)
+            try:
+                return super().run(*args, check=check, timeout=timeout)
+            except AdbTransportError as error:
+                if not (check and args[:2] == ("shell", "input")):
+                    raise
+                with progress.pause_countdown():
+                    self._restore_transport(error)
+                raise InputUnconfirmed("点击或滑动未确认送达，已恢复连接并重新核对页面") from error
         try:
             return self._read_query(args, timeout)
         except (AdbTransportError, subprocess.TimeoutExpired) as error:
@@ -653,8 +668,14 @@ class FullAutoAdb(Adb):
                 pass
         return b""
 
+    def _restore_transport(self, error: AdbTransportError) -> None:
+        """把无线连接拉回来。不重放已经失败的点击或滑动。"""
+        self._recover_query(("shell", "dumpsys", "window"), "读取前台应用", 10, error,
+                            resumed="ADB 已恢复，本次输入未重放，重新核对当前页面")
+
     def _recover_query(self, args: tuple[str, ...], operation: str, timeout: float,
-                       error: AdbTransportError | subprocess.TimeoutExpired) -> bytes:
+                       error: AdbTransportError | subprocess.TimeoutExpired, *,
+                       resumed: str | None = None) -> bytes:
         started = time.monotonic()
         deadline = started + self.RECOVERY_LIMIT
         attempt = 0
@@ -683,7 +704,7 @@ class FullAutoAdb(Adb):
                 except (AdbTransportError, subprocess.TimeoutExpired) as retry_error:
                     latest_error = retry_error
                     continue
-                report("adb.recovery.ok", f"ADB 已恢复，{operation}成功，继续当前任务",
+                report("adb.recovery.ok", resumed or f"ADB 已恢复，{operation}成功，继续当前任务",
                        task=CURRENT_TASK or FULL_AUTO_LABEL, attempt=attempt)
                 return result
             raise FullAutoConnectionLost(f"{operation}失败后，ADB 连续 {self.RECOVERY_LIMIT} 秒未恢复") from latest_error
@@ -770,10 +791,14 @@ class Session:
         hold = self.profile.tap_hold() if allow_hold else 0.0
         post_wait = self.profile.post_tap()
         run_log.event("tap.input", x=int(x), y=int(y), hold_seconds=hold, post_wait_seconds=post_wait)
-        if hold:
-            self.adb.long_press(x, y, hold)
-        else:
-            self.adb.tap(x, y)
+        try:
+            if hold:
+                self.adb.long_press(x, y, hold)
+            else:
+                self.adb.tap(x, y)
+        except InputUnconfirmed:
+            report("input.unconfirmed", f"「{text}」的点击未确认送达，不重复点击", level="warn")
+            raise
         if after_input is not None:
             after_input()
         report("tap", "点击", text=text, x=int(x), y=int(y), seconds=round(post_wait, 2),
@@ -1049,8 +1074,9 @@ class Session:
 # ------------------------------------------------------------------ 自动执行
 
 AUTO_ORDER = ("check-in", "listen", "ad", "video", "watch", "flip-card", "chest", "shop")
-FULL_AUTO_ORDER = ("check-in", "chest", "shop", "ad", "flip-card")
-FULL_AUTO_COMPLETION_TASKS = ("chest", "shop", "ad", "listen", "watch")
+FULL_AUTO_ORDER = ("check-in", "chest", "shop", "listen", "flip-card", "watch", "ad")
+FULL_AUTO_COMPLETION_TASKS = ("chest", "shop", "listen", "watch", "ad")
+AUTO_NOT_READY = 4
 FULL_AUTO_LABEL = "全自动"
 FULL_AUTO_TASK_GAP = 31
 FULL_AUTO_RECHECK = 30
@@ -1399,7 +1425,10 @@ def _full_auto_availability(row: FortuneRow, key: str) -> TaskAvailability:
         done_text = "已完成"
     elif key == "check-in":
         done_text = next((text for text in (*subtitles, *controls)
-                          if re.search(r"今日已签到|今日已领取|明天继续签到|明日再来", text)), "")
+                          if re.search(
+                              r"今日已签到|今日已领取|明天继续签到|明日再来|已连签\s*\d{1,3}\s*天",
+                              text,
+                          )), "")
         streak = any(re.search(r"已签到\s*\d{1,3}\s*天", text) for text in (*subtitles, row.anchor.text))
         if not done_text and streak and row.button is not None and row.button.text.strip() == "去签到":
             return TaskAvailability(row.button)
@@ -2416,7 +2445,12 @@ def _listen_resume_screen(screen: Screen) -> bool:
             or _cumulative_reward(screen) or _listen_board(screen))
 
 
-def _task_listen(session_obj: Session) -> str:
+def _flip_resume_screen(screen: Screen) -> bool:
+    """翻卡弹窗或已打开的翻卡广告要接着结算，不能先按返回。"""
+    return _reward_task(screen) == "flip-card" or _flip_ad_open(screen)
+
+
+def _task_listen(session_obj: Session, *, one_tier: bool = False) -> str:
     screen = session_obj.capture_in_app()
     total = 0
     if (_ad_session_screen(screen) and _reward_task(screen) is None
@@ -2429,6 +2463,8 @@ def _task_listen(session_obj: Session) -> str:
         screen, receipt_amount = _finish_listen_reward(session_obj, screen)
         if total:
             progress.coin_event(TASKS["listen"].name, receipt_amount)
+        if one_tier:
+            return "已结算当前听歌奖励，交接下一项任务"
     elif not _listen_board(screen):
         if not _ensure_fortune(session_obj):
             return "未确认福利中心，未点击档位"
@@ -2450,6 +2486,8 @@ def _task_listen(session_obj: Session) -> str:
             if visible:
                 refreshed = _recheck_listen_tiers(session_obj, screen, sweep_total)
                 if refreshed is None:
+                    if one_tier:
+                        raise TierNotReady("已核对的听歌档位仍待刷新，先切换下一项")
                     return f"共领取 {total} 个听歌档位，已结算档位的界面仍待刷新"
                 screen, sweep_total = refreshed
                 settled_slots.clear()
@@ -2487,6 +2525,10 @@ def _task_listen(session_obj: Session) -> str:
         progress.coin_event(TASKS["listen"].name, earned)
         report("listen.tier", f"已完成 {total} 个听歌档位", claimed=total,
                visible_pending=len(_pending_listen_tiers(screen)), coins=after, delta=earned)
+        if one_tier:
+            return "已领取 1 个听歌档位，交接下一项任务"
+    if one_tier and total == 0:
+        raise TierNotReady("没有识别到「待领取」听歌档位")
     return f"共领取 {total} 个听歌档位" if total else "没有识别到「待领取」听歌档位"
 
 
@@ -2775,16 +2817,20 @@ def _watch_feed(screen: Screen, *, focused: bool = False) -> bool:
     from io import BytesIO
     from PIL import Image, ImageOps
 
-    bands = ((0.41, 0.038, 0.59, 0.077), (0.224, 0.873, 0.374, 0.922))
+    title_band = (0.41, 0.038, 0.59, 0.077)
+    # 倍速有的在左下，有的在底部播放条正中（例如「1.0x」）。
+    speed_bands = ((0.224, 0.873, 0.374, 0.922), (0.38, 0.850, 0.62, 0.945))
     with Image.open(BytesIO(screen.png)) as image:
-        crops = []
-        for bounds in bands:
+        def mask(bounds: tuple[float, float, float, float]):
             box = tuple(round(value * image.size[index % 2]) for index, value in enumerate(bounds))
             cropped = ImageOps.grayscale(image.crop(box))
-            crops.append(cropped.point(lambda value: 0 if value >= 205 else 255))
-    title, speed = crops
+            return cropped.point(lambda value: 0 if value >= 205 else 255)
+
+        title = mask(title_band)
+        speeds = [mask(bounds) for bounds in speed_bands]
     confirmed = any(line["text"].strip() == "视频" for line in _zoomed_ocr(title, 3, border=23)) and any(
-        re.fullmatch(WATCH_FEED_SPEED_RE, line["text"].strip()) for line in _zoomed_ocr(speed, 3, border=23))
+        re.fullmatch(WATCH_FEED_SPEED_RE, line["text"].strip())
+        for speed in speeds for line in _zoomed_ocr(speed, 3, border=23))
     if confirmed:
         run_log.event("watch.feed.ocr", source="header_and_playback_speed")
     return confirmed
@@ -2868,8 +2914,16 @@ def _browse_watch_feed(session_obj: Session, screen: Screen, remaining: int | No
                distance=abs(gesture[3] - gesture[1]), duration=gesture[4] / 1000)
         session_obj.save()
         time.sleep(wait)
-        page, screen = _wait_watch_page(session_obj, session_obj.capture_in_app(),
-                                        failure="滑动后仍未确认视频、奖励或福利页面")
+        try:
+            page, screen = _wait_watch_page(session_obj, session_obj.capture_in_app(),
+                                            failure="滑动后仍未确认视频、奖励或福利页面")
+        except UnconfirmedAd:
+            report("watch.feed.back", "滑动后页面未确认，返回后重新核对")
+            session_obj.check_foreground()
+            session_obj.adb.key("KEYCODE_BACK")
+            time.sleep(0.8)
+            page, screen = _wait_watch_page(session_obj, session_obj.capture_in_app(),
+                                            failure="返回后仍未确认视频、奖励或福利页面")
         if page != "feed":
             return page, screen
 
@@ -2917,7 +2971,7 @@ def _watch_claim_changed(before: FortuneRow, target: Line, current: Screen) -> b
                for line in _tier_row(current, "看视频"))
 
 
-def _task_watch(session_obj: Session, *, initial: Screen | None = None) -> str:
+def _task_watch(session_obj: Session, *, initial: Screen | None = None, one_tier: bool = False) -> str:
     screen = initial if initial is not None else session_obj.capture_in_app()
     page, screen = _wait_watch_page(session_obj, screen, failure="未确认看视频任务的起始页面")
     total = 0
@@ -2934,6 +2988,10 @@ def _task_watch(session_obj: Session, *, initial: Screen | None = None) -> str:
             if claim_pending:
                 total += 1
                 claim_pending = False
+            elif one_tier:
+                total = max(total, 1)
+            if one_tier and total >= 1 and page != "feed":
+                return f"已领取 {total} 个看视频档位，交接下一项任务"
             continue
         if page == "feed":
             page, screen = _browse_watch_feed(session_obj, screen, remaining)
@@ -2964,10 +3022,14 @@ def _task_watch(session_obj: Session, *, initial: Screen | None = None) -> str:
                 claim_pending = True
             else:
                 total += 1
+                if one_tier:
+                    return f"已领取 {total} 个看视频档位，交接下一项任务"
             viewing = False
             checkpoints_without_progress = 0
             continue
 
+        if one_tier and viewing:
+            raise TierNotReady(f"本轮看视频后未出现待领取档位（本次已领取 {total} 个档位）")
         next_remaining = _watch_remaining(row)
         if viewing:
             if next_remaining is not None and (remaining is None or next_remaining < remaining):
@@ -3087,7 +3149,11 @@ def _open_flip_panel(session_obj: Session, board: Screen, button: Line) -> Scree
             except (AdbError, subprocess.TimeoutExpired):
                 pass
 
-        session_obj.tap_line(line, view, after_input=capture_toast)
+        try:
+            session_obj.tap_line(line, view, after_input=capture_toast)
+        except InputUnconfirmed:
+            report("flip.input.unconfirmed", "翻卡入口点击未确认送达，重新核对当前页面", level="warn")
+            return _flip_panel(session_obj, entry_rank=rank)
         busy = False
         if early_png:
             frame = Screen(early_png, view.width, view.height, [])
@@ -3180,7 +3246,12 @@ def _task_flip(session_obj: Session, *, entry: TaskEntry | None = None) -> str:
             report("flip.ad.direct", f"{FLIP_RANKS[rank]}位卡已打开广告，开始确认倒计时和结算")
             _watch_ad(session_obj, return_to_reward=True, initial=screen)
         else:
-            session_obj.tap_line(offer, screen)
+            try:
+                session_obj.tap_line(offer, screen)
+            except InputUnconfirmed:
+                report("flip.input.unconfirmed", "翻卡点击未确认送达，重新核对当前页面", level="warn")
+                screen = session_obj.capture_in_app()
+                continue
             _watch_ad(session_obj, return_to_reward=True)
         ads += 1
         seen_ranks.add(rank)
@@ -3211,8 +3282,13 @@ def _task_flip(session_obj: Session, *, entry: TaskEntry | None = None) -> str:
             if amount is None or amount >= MIN_AD_OFFER_COINS:
                 if offer.text in bonuses:
                     raise UnconfirmedAd("最终翻卡广告播放后仍未结算")
+                try:
+                    session_obj.tap_line(offer, screen)
+                except InputUnconfirmed:
+                    report("flip.input.unconfirmed", "翻卡点击未确认送达，重新核对当前页面", level="warn")
+                    screen = session_obj.capture_in_app()
+                    continue
                 bonuses.add(offer.text)
-                session_obj.tap_line(offer, screen)
                 _watch_ad(session_obj, return_to_reward=True)
                 ads += 1
                 screen = _flip_panel(session_obj)
@@ -3222,7 +3298,12 @@ def _task_flip(session_obj: Session, *, entry: TaskEntry | None = None) -> str:
             claims = _claims_below(offer, claims)
         if len(claims) != 1:
             raise UnconfirmedAd("四张卡已翻开，最终领奖控件未确认")
-        session_obj.tap_line(claims[0], screen)
+        try:
+            session_obj.tap_line(claims[0], screen)
+        except InputUnconfirmed:
+            report("flip.input.unconfirmed", "翻卡点击未确认送达，重新核对当前页面", level="warn")
+            screen = session_obj.capture_in_app()
+            continue
         screen = session_obj.capture_in_app()
         if _reward_task(screen) == "flip-card":
             raise UnconfirmedAd("四张卡已翻开，领奖结果未确认")
@@ -3259,7 +3340,7 @@ AUTO_TASKS = {
 
 
 def auto_run(session_obj: Session, key: str, *, new_round: bool = False,
-             prepared: tuple[Screen, TaskEntry] | None = None) -> int:
+             prepared: tuple[Screen, TaskEntry] | None = None, one_tier: bool = False) -> int:
     """自动执行单个任务；all 时按顺序执行本轮所有未排除任务。"""
     keys = [item for item in AUTO_ORDER if item not in EXCLUDED_TASKS] if key == "all" else [key]
     if new_round:
@@ -3271,6 +3352,7 @@ def auto_run(session_obj: Session, key: str, *, new_round: bool = False,
 
     failures = 0
     retry_later = False
+    not_ready = False
     try:
         for item in keys:
             name = TASKS[item].name
@@ -3290,22 +3372,39 @@ def auto_run(session_obj: Session, key: str, *, new_round: bool = False,
                         top = current
                     elif item == "check-in" and _check_in_card(current):
                         top = current
+                    elif item == "flip-card" and _flip_resume_screen(current):
+                        top = current
                     else:
                         top = _start_fortune_task(session_obj)
                 before = coins_on(top, retry_numbers=True)
                 earning = earnings.start("soda", name, before, task_key=item, serial=session_obj.adb.serial)
                 if new_round:
                     ledger_started = _round_begin(session_obj, name, "自动执行", coins=before) == 0
-                if item in {"watch", "check-in"}:
+                if item == "listen":
+                    note = AUTO_TASKS[item](session_obj, one_tier=one_tier)
+                elif item == "watch":
+                    initial = prepared[1][0] if prepared is not None else top
+                    note = AUTO_TASKS[item](session_obj, initial=initial, one_tier=one_tier)
+                elif item == "check-in":
                     initial = prepared[1][0] if prepared is not None else top
                     note = AUTO_TASKS[item](session_obj, initial=initial)
+                elif item == "flip-card" and prepared is None and _flip_resume_screen(top):
+                    note = AUTO_TASKS[item](session_obj)
                 elif prepared is not None:
                     note = AUTO_TASKS[item](session_obj, entry=prepared[1])
                 else:
                     note = AUTO_TASKS[item](session_obj)
                 status = "complete"
-            except (ShopDailyDone, CheckInUnavailable) as done:
+            except (ShopDailyDone, CheckInUnavailable, TierNotReady) as done:
                 status, note = "skipped", str(done)
+                not_ready = isinstance(done, TierNotReady)
+            except InputUnconfirmed as error:
+                status, note = "unconfirmed", str(error)
+                retry_later = item == "flip-card" and prepared is not None
+                if not retry_later:
+                    failures += 1
+                    stop_round = True
+                report("input.unconfirmed", note, task=item, level="warn")
             except FlipEntryNotOpened as error:
                 status, note = "unconfirmed", str(error)
                 retry_later = prepared is not None
@@ -3357,6 +3456,8 @@ def auto_run(session_obj: Session, key: str, *, new_round: bool = False,
 
     if retry_later:
         return AUTO_RETRY_LATER
+    if not_ready:
+        return AUTO_NOT_READY
     return 1 if failures else 0
 
 
@@ -3376,14 +3477,15 @@ def run_full_auto(session_obj: Session) -> int:
     def completed_today() -> bool:
         if not completion_tasks <= daily_done or datetime.now().date() != day or flip_entry_failures == 1:
             return False
-        message = "今日开宝箱、听歌、逛街、看广告和看视频均已完成"
+        message = "今日开宝箱、逛街、听歌、看视频和看广告均已完成"
         if flip_entry_failures > 1:
             message += "，翻卡入口复查仍未响应"
         report("full.complete", f"{message}，已停止全自动", task=FULL_AUTO_LABEL)
         return True
 
     set_task(FULL_AUTO_LABEL)
-    report("full.start", "按签到、开宝箱、逛街、看广告、翻卡的顺序巡检，使用当前配置的 OCR")
+    report("full.start", "按签到、开宝箱、逛街、听歌、翻卡、看视频、看广告的顺序巡检。"
+           "听歌和看视频每次只完成一个档位，签到每天只运行一次")
     try:
         while True:
             if (today := datetime.now().date()) != day:
@@ -3395,6 +3497,22 @@ def run_full_auto(session_obj: Session) -> int:
                 report("full.day", "已进入新的一天，重新核对各任务状态")
             if session_obj.shop_done_on == day:
                 daily_done.add("shop")
+            opening = session_obj.capture_in_app()
+            if (_flip_resume_screen(opening) and "flip-card" not in daily_done
+                    and time.monotonic() >= check_at.get("flip-card", 0)):
+                report("full.flip.resume", "翻卡弹窗仍在，先完成当前翻卡")
+                outcome = auto_run(session_obj, "flip-card")
+                now = time.monotonic()
+                if outcome == AUTO_RETRY_LATER:
+                    check_at["flip-card"] = now + FULL_AUTO_FLIP_RETRY
+                    report("full.task.defer", f"翻卡入口暂未响应，{FULL_AUTO_FLIP_RETRY} 秒后复查，继续巡检其他任务",
+                           task="flip-card", level="warn")
+                elif outcome:
+                    report("full.error", "「翻卡」未确认完成，停止全自动", level="warn")
+                    return 1
+                else:
+                    daily_done.add("flip-card")
+                    next_start_at = now + FULL_AUTO_TASK_GAP
             for key in check_order:
                 if (key in daily_done or (key not in run_tasks and not runnable_required <= daily_done)
                         or time.monotonic() < check_at.get(key, 0)):
@@ -3424,8 +3542,14 @@ def run_full_auto(session_obj: Session) -> int:
                     continue
                 if entry is not None and key in run_tasks:
                     report("full.task.start", f"已确认「{entry[1].text}」，开始「{name}」", task=key)
-                    outcome = auto_run(session_obj, key, prepared=(top, entry))
+                    outcome = auto_run(session_obj, key, prepared=(top, entry),
+                                       one_tier=key in {"listen", "watch"})
                     now = time.monotonic()
+                    if outcome == AUTO_NOT_READY:
+                        set_task(FULL_AUTO_LABEL)
+                        check_at[key] = now + FULL_AUTO_RECHECK
+                        report("full.tier.wait", f"「{name}」这一轮没有可领档位，先切换下一项", task=key)
+                        continue
                     next_start_at = now + FULL_AUTO_TASK_GAP
                     if key == "flip-card" and outcome == AUTO_RETRY_LATER:
                         set_task(FULL_AUTO_LABEL)
@@ -3492,7 +3616,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="只读识别一个任务的当前状态")
     p_status.add_argument("task", choices=TASKS)
     p_status.add_argument("--ai", choices=AI_MODES, help="off 只用 OCR；auto 看不清时用 AI；on 强制调用")
-    p_auto = sub.add_parser("auto", help="自动执行单个任务、旧版一轮任务，或用 full 持续巡检四项任务")
+    p_auto = sub.add_parser("auto", help="自动执行单个任务、旧版一轮任务，或用 full 按七项任务持续巡检")
     p_auto.add_argument("task", choices=[*AUTO_ORDER, "all", "full"])
     p_auto.add_argument("--max-ads", type=int, help="兼容旧命令，续看统一按 100 金币判断")
     p_auto.add_argument("--round", action="store_true", help="开新一轮并逐项写账本")
