@@ -106,8 +106,16 @@ class UnconfirmedAd(UnresolvedScreen):
     """广告尚未核实，保留当前页面供人工检查。"""
 
 
+class AdNotStarted(UnconfirmedAd):
+    """启动等待结束，未见广告且已回到福利页。"""
+
+    def __init__(self, board: Screen) -> None:
+        super().__init__("返回福利中心，未确认本次广告或视频机会和结算")
+        self.board = board
+
+
 class FlipEntryNotOpened(UnconfirmedAd):
-    """翻卡入口没有打开，已复核仍停留在原福利任务行。"""
+    """翻卡入口或卡片广告没有打开，已复核仍停留在原福利任务行。"""
 
     def __init__(self, message: str, board: Screen | None = None) -> None:
         super().__init__(message)
@@ -1909,6 +1917,8 @@ def _wait_for_coin_ad(session_obj: Session, screen: Screen | None, *, feed: bool
                 time.sleep(0.8)
                 continue
             if _task_time(session_obj) >= transition_deadline:
+                if not ad_seen and _task_list_open(current):
+                    raise AdNotStarted(current)
                 raise UnconfirmedAd("返回福利中心，未确认本次广告或视频机会和结算")
 
         if exit_sent:
@@ -3122,6 +3132,11 @@ def _flip_ad_open(screen: Screen) -> bool:
     return _ad_header(screen) and not _ad_returned_to_board(screen)
 
 
+def _same_flip_entry(screen: Screen, rank: int) -> bool:
+    return (_task_list_open(screen) and _flip_board_count(screen) == rank
+            and _fortune_row(screen, "flip-card").button is not None)
+
+
 def _flip_panel(session_obj: Session, *, entry_rank: int | None = None, busy: bool = False) -> Screen:
     same_board = 0
     for attempt in range(4):
@@ -3133,9 +3148,7 @@ def _flip_panel(session_obj: Session, *, entry_rank: int | None = None, busy: bo
         if _reward_task(screen) == "flip-card" or _cumulative_reward(screen):
             return screen
         busy = busy or _flip_busy_message(screen.lines)
-        if (entry_rank is not None and _task_list_open(screen)
-                and _flip_board_count(screen) == entry_rank
-                and _fortune_row(screen, "flip-card").button is not None):
+        if entry_rank is not None and _same_flip_entry(screen, entry_rank):
             same_board += 1
         else:
             same_board = 0
@@ -3300,7 +3313,18 @@ def _task_flip(session_obj: Session, *, entry: TaskEntry | None = None) -> str:
                 report("flip.input.unconfirmed", "翻卡点击未确认送达，重新核对当前页面", level="warn")
                 screen = session_obj.capture_in_app()
                 continue
-            _watch_ad(session_obj, return_to_reward=True)
+            try:
+                _watch_ad(session_obj, return_to_reward=True)
+            except AdNotStarted as error:
+                # 仅在两帧都确认原位卡仍可翻时延期，不能把广告未启动算作已翻。
+                if not _same_flip_entry(error.board, rank):
+                    raise
+                time.sleep(0.6)
+                if not _same_flip_entry(session_obj.capture_in_app(), rank):
+                    raise
+                raise FlipEntryNotOpened(
+                    f"{FLIP_RANKS[rank]}位卡广告未启动，已回到福利页，仍为 {rank}/4 张"
+                ) from error
         ads += 1
         seen_ranks.add(rank)
         screen = _flip_panel(session_obj)
@@ -3388,7 +3412,8 @@ AUTO_TASKS = {
 
 
 def auto_run(session_obj: Session, key: str, *, new_round: bool = False,
-             prepared: tuple[Screen, TaskEntry] | None = None, one_tier: bool = False) -> int:
+             prepared: tuple[Screen, TaskEntry] | None = None, one_tier: bool = False,
+             resume_full_flip: bool = False) -> int:
     """自动执行单个任务；all 时按顺序执行本轮所有未排除任务。"""
     keys = [item for item in AUTO_ORDER if item not in EXCLUDED_TASKS] if key == "all" else [key]
     if new_round:
@@ -3455,7 +3480,7 @@ def auto_run(session_obj: Session, key: str, *, new_round: bool = False,
                 report("input.unconfirmed", note, task=item, level="warn")
             except FlipEntryNotOpened as error:
                 status, note = "unconfirmed", str(error)
-                retry_later = prepared is not None
+                retry_later = prepared is not None or resume_full_flip
                 failures += 1
                 stop_round = True
                 report("flip.entry.unavailable", note, task=item, level="warn")
@@ -3555,18 +3580,20 @@ def run_full_auto(session_obj: Session) -> int:
             if (_flip_resume_screen(opening) and "flip-card" not in daily_done
                     and time.monotonic() >= check_at.get("flip-card", 0)):
                 report("full.flip.resume", "翻卡弹窗仍在，先完成当前翻卡")
-                outcome = auto_run(session_obj, "flip-card")
+                outcome = auto_run(session_obj, "flip-card", resume_full_flip=True)
                 now = time.monotonic()
+                next_start_at = now + FULL_AUTO_TASK_GAP
                 if outcome == AUTO_RETRY_LATER:
+                    flip_entry_failures += 1
                     check_at["flip-card"] = now + FULL_AUTO_FLIP_RETRY
-                    report("full.task.defer", f"翻卡入口暂未响应，{FULL_AUTO_FLIP_RETRY} 秒后复查，继续巡检其他任务",
+                    report("full.task.defer", f"翻卡暂未推进，{FULL_AUTO_FLIP_RETRY} 秒后复查，继续巡检其他任务",
                            task="flip-card", level="warn")
                 elif outcome:
                     report("full.error", "「翻卡」未确认完成，停止全自动", level="warn")
                     return 1
                 else:
                     daily_done.add("flip-card")
-                    next_start_at = now + FULL_AUTO_TASK_GAP
+                    flip_entry_failures = 0
             for key in check_order:
                 if (key in daily_done or (key not in run_tasks and not runnable_required <= daily_done)
                         or time.monotonic() < check_at.get(key, 0)):
@@ -3611,7 +3638,7 @@ def run_full_auto(session_obj: Session) -> int:
                         if completed_today():
                             return 0
                         check_at[key] = now + FULL_AUTO_FLIP_RETRY
-                        report("full.task.defer", f"翻卡入口暂未响应，{FULL_AUTO_FLIP_RETRY} 秒后复查，继续巡检其他任务",
+                        report("full.task.defer", f"翻卡暂未推进，{FULL_AUTO_FLIP_RETRY} 秒后复查，继续巡检其他任务",
                                task=key, level="warn")
                         continue
                     if outcome:

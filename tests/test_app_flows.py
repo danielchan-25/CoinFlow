@@ -1845,6 +1845,84 @@ def test_soda_flip_preserves_unconfirmed_or_active_page(monkeypatch, state):
     assert clicks == ['去翻卡']
 
 
+@pytest.mark.parametrize('resume_panel', [False, True])
+def test_soda_full_auto_defers_unstarted_card_ad_and_checks_other_tasks(monkeypatch, resume_panel):
+    board = flip_board()
+    panel = toutiao_page(('看广告翻十位卡', .5, .55))
+    button = soda._fortune_row(board, 'flip-card').button
+    current = panel if resume_panel else board
+    elapsed, taps, results, scans = [], [], [], []
+
+    def tap(line, _page, **kwargs):
+        nonlocal current
+        taps.append(line.text)
+        current = panel if line.text == '去翻卡' else board
+
+    def scan(_session, key, top):
+        scans.append((key, sum(elapsed)))
+        if key == 'flip-card' and not results:
+            return soda.TaskAvailability(button=button), (board, button)
+        return soda.TaskAvailability(daily_done=True, done_text='明日再来'), None
+
+    def finish(after, status):
+        results.append((after, status, sum(elapsed)))
+
+    session = SimpleNamespace(adb=SimpleNamespace(serial='test'), shop_done_on=None,
+                              capture_in_app=lambda: current, tap_line=tap, coins=lambda: 23683)
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: sum(elapsed), sleep=elapsed.append))
+    monkeypatch.setattr(progress, 'ad_countdown', lambda *_: nullcontext(lambda _: None))
+    monkeypatch.setattr(progress, 'wait', lambda *args: elapsed.append(args[-1]))
+    monkeypatch.setattr(soda.earnings, 'start', lambda *args, **kw: SimpleNamespace(finish=finish))
+    monkeypatch.setattr(soda, '_start_fortune_task', lambda _: current)
+    monkeypatch.setattr(soda, '_scan_full_auto_task', scan)
+    assert soda.run_full_auto(session) == 0
+    assert taps == (['看广告翻十位卡'] if resume_panel else ['去翻卡', '看广告翻十位卡'])
+    assert len(results) == 1 and results[0][:2] == (23683, 'unconfirmed')
+    end = results[0][2]
+    assert end >= 12
+    assert any(key == 'watch' and 30 <= when - end < 120 for key, when in scans)
+    assert scans[-1][0] == 'flip-card'
+    assert scans[-1][1] - end >= soda.FULL_AUTO_FLIP_RETRY
+
+
+@pytest.mark.parametrize('state', ['changed', 'hidden', 'ad', 'unknown'])
+def test_soda_flip_does_not_defer_when_recheck_cannot_confirm_same_card(monkeypatch, state):
+    board = flip_board()
+    other = flip_board()
+    if state == 'changed':
+        other.lines[3].text = '已得28金币，翻百位卡最高得998'
+    elif state == 'hidden':
+        other.lines.pop(4)
+    elif state == 'ad':
+        other = toutiao_page(('广告', .1, .05), ('24秒后可领奖励', .8, .05))
+    else:
+        other.lines.clear()
+    panel = toutiao_page(('看广告翻十位卡', .5, .55))
+    frames = iter((panel, other))
+    app = SimpleNamespace(capture_in_app=frames.__next__, tap_line=lambda *_: None)
+
+    def failed_ad(*args, **kwargs):
+        raise soda.AdNotStarted(board)
+
+    monkeypatch.setattr(soda, '_watch_ad', failed_ad)
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(sleep=lambda _: None))
+    with pytest.raises(soda.AdNotStarted):
+        soda._task_flip(app)
+
+
+def test_soda_ad_with_countdown_and_no_receipt_is_not_an_unstarted_ad(monkeypatch):
+    board = flip_board()
+    ad = toutiao_page(('广告', .1, .05), ('15秒后可领奖励', .8, .05))
+    app = SimpleNamespace(adb=SimpleNamespace(), capture_in_app=lambda: board)
+    elapsed = []
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: sum(elapsed), sleep=elapsed.append))
+    monkeypatch.setattr(progress, 'wait_observed_ad', lambda *args: elapsed.append(args[-1]))
+    with pytest.raises(soda.UnconfirmedAd) as failure:
+        soda._wait_for_coin_ad(app, ad, feed=False, budget=150, awaiting_new=False,
+                               observe_time=lambda _: None, return_to_reward=True)
+    assert type(failure.value) is soda.UnconfirmedAd
+
+
 def test_soda_flip_resumes_from_tens_and_watches_three_card_ads(monkeypatch):
     board = flip_board()
     panels = [ocr.Screen(b'', 1080, 2400, [ocr.Line(f'看广告翻{rank}位卡', .50, .60, .24, .02)])
