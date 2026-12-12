@@ -680,6 +680,15 @@ def test_soda_rewind_rejects_stationary_collapsed_header_and_reward_overlay():
     assert not soda._task_list_open(soda_split_assets(('恭喜累计获得奖励', .5, .4)))
 
 
+def test_soda_watch_popup_compact_balance_needs_unique_adjacent_digits():
+    labels = [('福利中心', .29, .056), ('金币收益', .105, .103), ('丶22271', .21, .101)]
+    cash = ('现金收益25．90', .46, .103)
+    assert soda.coins_on(toutiao_page(*labels, cash)) == 22271
+    assert soda.coins_on(toutiao_page(*labels)) is None
+    assert soda.coins_on(toutiao_page(*labels, cash, ('126', .32, .103))) is None
+    assert soda.coins_on(toutiao_page(*labels[:2], cash, ('126', .31, .101))) is None
+
+
 def test_soda_original_asset_card_still_reads_amount_above_label():
     page = toutiao_page(('福利中心', .29, .056), ('我的资产', .18, .13),
                         ('金币收益', .15, .207), ('9243', .15, .177), ('现金收益', .51, .207))
@@ -940,6 +949,73 @@ def test_soda_shop_resume_requires_a_verified_floating_timer(monkeypatch):
                                                     ('金币收益17024', .2, .1), ('1秒', .86, .76)))
     monkeypatch.setattr(soda, '_shop_badge', lambda _: soda.ShopFrame(badge_visible=True, daily_done=True))
     assert not soda._shop_resume_screen(toutiao_page(('来自抖音', .86, .63)))
+
+
+def soda_watch_popup(y, amount=176, title='恭喜看18个视频获得'):
+    return toutiao_page(('福利中心', .29, .056), ('金币收益', .105, .103), ('丶22271', .21, .101),
+                        ('现金收益25．90', .46, .103), (title, .50, .383), ('+126金币', .50, .479),
+                        (f'看广告膨胀领{amount}金币', .50, y))
+
+
+def test_soda_full_auto_resumes_watch_reward_after_button_slides_down(monkeypatch, recorded_countdowns):
+    moving = soda_watch_popup(.505)
+    stable = soda_watch_popup(.575)
+    assert soda._reward_task(stable) == 'watch' and not soda._task_list_open(stable)
+    ad = toutiao_page(('广告', .16, .04), ('18秒后可领奖励', .30, .05))
+    end = toutiao_page(('广告', .16, .04), ('反馈', .72, .05), ('继续观看×', .917, .061))
+    receipt = toutiao_page(('恭喜累计获得奖励', .50, .4), ('开心收下', .50, .58))
+    board = soda_split_assets(('22447', .25, .192))
+    frames = iter((moving, moving, stable, stable, ad, end, receipt, receipt, board))
+    elapsed, taps, outcomes, scans = [], [], [], []
+    app = object.__new__(soda.Session)
+    app.adb = SimpleNamespace(serial='test')
+    app.shop_done_on = None
+    app.capture_in_app = lambda: next(frames, board)
+    app.profile = SimpleNamespace(pre_tap=lambda: 0, stable_delay=lambda: 0,
+                                  rules=SimpleNamespace(num=lambda _: 3), same_bounds=lambda a, b: a == b)
+    app.tap_line = lambda line, page: taps.append((line.text, page))
+
+    def start(app, name, before, *, task_key, serial):
+        return SimpleNamespace(finish=lambda after, status: outcomes.append(
+            (task_key, before, after, status, sum(elapsed))))
+
+    def scan(_app, key, top):
+        assert top is board
+        scans.append((key, sum(elapsed)))
+        return soda.TaskAvailability(daily_done=True, done_text='明日再来'), None
+
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: sum(elapsed), sleep=elapsed.append))
+    monkeypatch.setattr(progress, 'wait', lambda *args: elapsed.append(args[-1]))
+    monkeypatch.setattr(progress, 'wait_observed_ad', lambda *args: elapsed.append(args[-1]))
+    monkeypatch.setattr(soda.earnings, 'start', start)
+    monkeypatch.setattr(soda, '_start_fortune_task', lambda _: board)
+    monkeypatch.setattr(soda, '_scan_full_auto_task', scan)
+    assert soda.run_full_auto(app) == 0
+    assert taps == [('看广告膨胀领176金币', stable), ('×', end), ('开心收下', receipt)]
+    assert recorded_countdowns == [18]
+    assert len(outcomes) == 1 and outcomes[0][:4] == ('watch', 22271, 22447, 'complete')
+    assert scans[0][0] == 'check-in' and scans[0][1] >= outcomes[0][-1] + soda.FULL_AUTO_TASK_GAP
+
+
+@pytest.mark.parametrize('change', ['unstable', 'other_task', 'price_drop'])
+def test_soda_watch_does_not_tap_expired_expansion(monkeypatch, change):
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(sleep=lambda _: None))
+    initial = soda_watch_popup(.505)
+    fresh = soda_watch_popup(.575, 99) if change == 'price_drop' else soda_watch_popup(.575, title='恭喜听歌获得')
+    target = None if change == 'unstable' else (fresh.lines[-1], fresh)
+    app = SimpleNamespace(stable_target=lambda *args: target,
+                          tap_line=lambda *_: pytest.fail('不应点击失效的膨胀按钮'))
+    if change == 'price_drop':
+        fresh.lines.append(ocr.Line('直接领取', .50, .64, .14, .018))
+        board = soda_split_assets(('22397', .25, .192))
+        taps = []
+        app.tap_line = lambda line, page: taps.append((line.text, page))
+        app.capture_in_app = lambda: board
+        assert soda._settle_modals(app, initial=initial, watch_reward=True) is board
+        assert taps == [('直接领取', fresh)]
+    else:
+        with pytest.raises(soda.UnconfirmedAd, match='未稳定|弹窗已变化'):
+            soda._settle_modals(app, initial=initial, watch_reward=True)
 
 
 def test_soda_full_auto_ad_opens_shop_and_rechecks_ad_after_settlement(monkeypatch, recorded_countdowns):

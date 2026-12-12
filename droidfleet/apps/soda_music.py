@@ -220,6 +220,17 @@ def coins_on(screen: Screen, *, retry_numbers: bool = False) -> Optional[int]:
     compact = re.fullmatch(r"金币收益[:：]?\s*([0-9]+|[0-9]{1,3}(?:[,，][0-9]{3})+)", label.text)
     if compact is not None:
         return int(re.sub("[,，]", "", compact.group(1)))
+    # 弹窗遮罩下，折叠栏可能被拆成「金币收益」「丶22271」「现金收益25.90」。
+    if label.text == "金币收益" and label.x < 0.17 and 0.08 <= label.y <= 0.13:
+        band = (label.y - 0.008, label.y + 0.008)
+        cash = ocr.find_all(screen, r"^现金收益", (0.35, 0.65), band)
+        if len(cash) == 1:
+            adjacent = [line for line in screen.lines if label.x < line.x < cash[0].x
+                        and band[0] <= line.y <= band[1]]
+            if len(adjacent) == 1 and abs(adjacent[0].min_x - label.max_x) <= 0.035:
+                match = re.fullmatch(r"[丶:：]?\s*(\d{1,3}(?:[,，]\d{3})+|\d+)", adjacent[0].text)
+                if match:
+                    return int(re.sub("[,，]", "", match[1]))
     amounts = [line.text for line in screen.lines if abs(line.x - label.x) < 0.09
                and 0.009 < label.y - line.y < 0.075
                and re.fullmatch(r"(?:[0-9]+|[0-9]{1,3}(?:[,，][0-9]{3})+)", line.text)]
@@ -1185,7 +1196,8 @@ def _reward_task(screen: Screen) -> str | None:
             return "listen"
         if "恭喜累计翻出" in line.text:
             return "flip-card"
-        if (re.fullmatch(r"(?:恭喜看视频.{0,12}|本次看视频已)获[得取](?:\s*[+＋]?[\d,，]+\s*金币)?",
+        if (re.fullmatch(r"(?:恭喜看(?:\s*\d+\s*个\s*)?视频.{0,12}|本次看视频已)"
+                         r"获[得取](?:\s*[+＋]?[\d,，]+\s*金币)?",
                          line.text.strip())
                 or re.fullmatch(r"当前共\s*\d+\s*金币待领", line.text.strip())
                 and _tier_anchor(screen, "看视频") is not None
@@ -1608,8 +1620,17 @@ def _settle_modals(session_obj: Session, *, initial: Screen | None = None, watch
         expansions = _reward_controls(screen, EXPAND_RE)
         if len(expansions) > 1:
             raise UnconfirmedAd("金币膨胀广告按钮不唯一，保留当前弹窗")
-        claims = _reward_controls(screen, CLAIM_RE)
         expand = expansions[0] if expansions else None
+        if watch_reward and expand is not None:
+            # 档位弹窗入场时按钮会下移，首帧坐标可能落在最终的金币数字上。
+            target = session_obj.stable_target(screen, EXPAND_RE.pattern, (0.25, 0.75), (0.46, 0.77))
+            if target is None:
+                raise UnconfirmedAd("看视频膨胀按钮位置或金额未稳定，保留当前弹窗")
+            expand, screen = target
+            if (_ad_session_screen(screen) or _cumulative_reward(screen)
+                    or _reward_task(screen) not in (None, "watch")):
+                raise UnconfirmedAd("看视频膨胀按钮所属弹窗已变化，保留当前页面")
+        claims = _reward_controls(screen, CLAIM_RE)
         if expand is not None:
             amount = _ad_button_coins(expand)
             if ((amount is not None and amount >= MIN_AD_OFFER_COINS)
@@ -3524,8 +3545,10 @@ def auto_run(session_obj: Session, key: str, *, new_round: bool = False,
                     top = prepared[0]
                 else:
                     current = session_obj.capture_in_app()
-                    # 听歌广告或已打开的签到卡要交给对应任务，不能在这里按返回。
+                    # 先将未结算的弹窗交给对应任务，避免返回福利页时误关。
                     if item == "listen" and _listen_resume_screen(current):
+                        top = current
+                    elif item == "watch" and _reward_task(current) == "watch":
                         top = current
                     elif item == "shop" and _shop_resume_screen(current):
                         top = current
@@ -3711,6 +3734,14 @@ def run_full_auto(session_obj: Session) -> int:
             if _pending_full_auto_reward(opening):
                 opening = _settle_between_tasks(session_obj, opening)
                 next_start_at = time.monotonic() + FULL_AUTO_TASK_GAP
+            if _reward_task(opening) == "watch":
+                report("full.watch.resume", "已确认看视频档位弹窗，先结算当前奖励")
+                if auto_run(session_obj, "watch", one_tier=True):
+                    report("full.error", "看视频奖励未确认，停止全自动", task=FULL_AUTO_LABEL, level="warn")
+                    return 1
+                next_start_at = time.monotonic() + FULL_AUTO_TASK_GAP
+                check_at["watch"] = next_start_at
+                set_task(FULL_AUTO_LABEL)
             if _shop_resume_screen(opening) and "shop" not in daily_done:
                 report("full.shop.resume", "已确认逛街倒计时标签，继续上次未结算的逛街任务")
                 if auto_run(session_obj, "shop"):
