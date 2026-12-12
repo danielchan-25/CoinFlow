@@ -1154,21 +1154,38 @@ def _exit_control(screen: Screen) -> Line | None:
     return exits.find_exit([line for line in screen.lines if line.y <= 0.20])
 
 
-def _ad_close_control(screen: Screen) -> Line | None:
-    for line in screen.lines:
-        if line.x < 0.72 or line.y > 0.16:
-            continue
-        if line.text.strip() in ("×", "x", "X", "✕"):
-            return line
-        if re.fullmatch(r"(?:(?:已)?(?:获得|领取)奖励|继续观看)\s*[×xX✕]", line.text.strip()):
-            # 文案和右端关闭图标常被合成一行。识别框有时会伸进屏幕右缘空白，
-            # 点在空白处关不掉结束页，所以落点只留图标宽度并离开右缘。
-            glyph = min(line.h * screen.height / screen.width, 24 / screen.width)
-            right = min(line.max_x, 1 - 84 / screen.width)
-            left = max(line.min_x, right - glyph)
-            if right - left < 12 / screen.width:
-                continue
-            return Line("×", (left + right) / 2, line.y, right - left, line.h)
+AD_CLOSE_MARKS = ("×", "x", "X", "✕")
+AD_END_BADGE_RE = re.compile(r"(?:反馈[|:]?)?(?:继续观看|(?:已)?(?:获得|领取)奖励)[×xX✕]?")
+
+
+def _ad_end_badge(lines: Sequence[Line]) -> Line | None:
+    return next((line for line in lines if line.y <= 0.16 and line.x >= 0.60 and line.max_x >= 0.80
+                 and AD_END_BADGE_RE.fullmatch(safety.normalize(line.text))), None)
+
+
+def _ad_close_control(screen: Screen, *, badge: Line | None = None) -> Line | None:
+    separate = next((line for line in screen.lines if line.x >= 0.72 and line.y <= 0.16
+                     and line.text.strip() in AD_CLOSE_MARKS), None)
+    if separate is not None:
+        return separate
+    if badge is None:
+        badge = _ad_end_badge(screen.lines)
+    if badge is None:
+        return None
+    # 分开识别紧挨着的「反馈」和结束徽标，优先使用局部 OCR 的关闭位置。
+    if screen.png:
+        bounds = (round(0.73 * screen.width), max(0, round((badge.min_y - 0.02) * screen.height)),
+                  round(0.97 * screen.width), round((badge.max_y + 0.02) * screen.height))
+        focused = _ad_end_badge(ocr.read_crop(screen, bounds))
+        if focused is not None and safety.normalize(focused.text).endswith(AD_CLOSE_MARKS):
+            badge = focused
+    if safety.normalize(badge.text).endswith(AD_CLOSE_MARKS):
+        # 整行识别框会伸进右缘空白。仅取右端图标宽度，并避开屏幕边缘。
+        glyph = min(badge.h * screen.height / screen.width, 24 / screen.width)
+        right = min(badge.max_x, 1 - 84 / screen.width)
+        left = max(badge.min_x, right - glyph)
+        if right - left >= 12 / screen.width:
+            return Line("×", (left + right) / 2, badge.y, right - left, badge.h)
     return None
 
 
@@ -1796,7 +1813,6 @@ def _wait_for_coin_ad(session_obj: Session, screen: Screen | None, *, feed: bool
         feed_ready = may_be_feed and (feed_edge is not None or feed_state is not None or _ad_feed_badge(current))
         counting = next((match for line in current.lines if line.y < 0.20
                          and (match := AD_COUNT_RE.search(line.text))), None)
-        close = _ad_close_control(current) if ad_page else None
         ad_seen = ad_seen or ad_page or feed_ready or counting is not None or offer is not None or initial_live
         if ocr.find(current, r"暂无(?:可用)?广告|广告(?:暂不可用|加载失败|次数已用完)",
                     (0.21, 0.79), (0.30, 0.75)) is not None:
@@ -1964,20 +1980,17 @@ def _wait_for_coin_ad(session_obj: Session, screen: Screen | None, *, feed: bool
                     report("ad.live.back", "已确认在直播间，返回广告结算")
                 time.sleep(1.2)
                 continue
-        finished = any(line.y <= 0.16 and line.x >= 0.60 and re.fullmatch(
-            r"(?:继续观看|(?:已)?(?:获得|领取)奖励)\s*[×xX✕]?", line.text.strip()
-        ) for line in current.lines)
-        if ad_page and (finished or (timer_seen and close is not None)):
-            control = close or ocr.find(current, r"^继续观看$", (0.65, 0.94), (0.02, 0.13))
+        badge = _ad_end_badge(current.lines) if ad_page else None
+        if ad_page and (badge is not None or timer_seen):
+            close = _ad_close_control(current, badge=badge) if close_attempts < 2 else None
             # 结束页的关闭点过一次后页面还在，再点当前图标；仍关不掉才返回。
-            retry_end_card = finished and close is not None and close_attempts < 2
-            if control is not None and (not close_sent or retry_end_card):
-                session_obj.tap_line(control, current)
+            if close is not None and not end_card_back_sent and (not close_sent or badge is not None):
+                session_obj.tap_line(close, current)
                 close_sent = True
                 close_attempts += 1
                 time.sleep(1.2)
                 continue
-            if finished and close_sent and not end_card_back_sent:
+            if badge is not None and close_sent and not end_card_back_sent:
                 session_obj.check_foreground()
                 session_obj.adb.key("KEYCODE_BACK")
                 end_card_back_sent = True
@@ -3497,7 +3510,13 @@ def run_full_auto(session_obj: Session) -> int:
                 report("full.day", "已进入新的一天，重新核对各任务状态")
             if session_obj.shop_done_on == day:
                 daily_done.add("shop")
+            set_task(FULL_AUTO_LABEL)
             opening = session_obj.capture_in_app()
+            if (_ad_header(opening) and _ad_end_badge(opening.lines) is not None
+                    and _reward_task(opening) != "flip-card"):
+                report("full.ad.resume", "发现上次留下的广告结束页，先完成结算")
+                opening = _settle_modals(session_obj, initial=opening)
+                next_start_at = time.monotonic() + FULL_AUTO_TASK_GAP
             if (_flip_resume_screen(opening) and "flip-card" not in daily_done
                     and time.monotonic() >= check_at.get("flip-card", 0)):
                 report("full.flip.resume", "翻卡弹窗仍在，先完成当前翻卡")

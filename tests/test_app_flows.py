@@ -526,6 +526,27 @@ def test_soda_end_card_close_stays_on_the_icon():
     assert close.max_x <= 0.93
 
 
+def test_soda_merged_end_card_uses_focused_close_bounds(monkeypatch):
+    screen = ocr.Screen(b'image', 1080, 2400, [
+        ocr.Line('广告', .16, .05, .06, .02),
+        ocr.Line('反馈 继续观看 ×', .775, .051, .302, .014),
+    ])
+    focused = ocr.Line('继续观看×', .849, .050, .156, .013)
+    crops = []
+
+    def read_crop(page, bounds):
+        assert page is screen
+        crops.append(bounds)
+        return [focused]
+
+    monkeypatch.setattr(ocr, 'read_crop', read_crop)
+    close = soda._ad_close_control(screen)
+    assert crops == [(788, 58, 1048, 187)]
+    assert close is not None and close.text == '×'
+    assert close.y == focused.y
+    assert 0.90 < close.min_x < close.max_x < 0.93
+
+
 def test_soda_retries_the_end_card_close_until_the_offer_appears(monkeypatch):
     end = toutiao_page(('广告', .16, .04), ('反馈', .72, .05), ('继续观看×', .917, .061))
     offer = toutiao_page(('再看一个视频额外获得', .50, .384), ('+50金币', .50, .442),
@@ -541,6 +562,26 @@ def test_soda_retries_the_end_card_close_until_the_offer_appears(monkeypatch):
     assert soda._wait_for_coin_ad(app, end, feed=False, budget=150, awaiting_new=False,
                                  observe_time=lambda _: None, return_to_reward=True) is True
     assert [item[0] for item in actions] == ['×', '×', '坚持退出']
+
+
+def test_soda_merged_end_card_tries_back_once_after_two_closes(monkeypatch):
+    end = ocr.Screen(b'', 1080, 2400, [
+        ocr.Line('广告', .16, .05, .06, .02),
+        ocr.Line('反馈继续观看×', .775, .051, .302, .014),
+    ])
+    counting = ocr.Screen(b'', end.width, end.height, [
+        *end.lines, ocr.Line('5秒后可领奖励', .30, .05, .18, .02),
+    ])
+    receipt = toutiao_page(('恭喜累计获得奖励', .50, .4), ('开心收下', .50, .58))
+    frames = iter((end, end, end, receipt))
+    actions = []
+    app = SimpleNamespace(adb=SimpleNamespace(key=actions.append), capture_in_app=frames.__next__,
+                          tap_line=lambda line, _page: actions.append(line.text), check_foreground=lambda: None)
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    monkeypatch.setattr(progress, 'wait_observed_ad', lambda *_: None)
+    assert soda._wait_for_coin_ad(app, counting, feed=False, budget=150, awaiting_new=False,
+                                 observe_time=lambda seconds: actions.append(seconds), return_to_reward=True)
+    assert actions == [5, '×', '×', 'KEYCODE_BACK']
 
 
 def test_soda_listen_settles_a_stuck_ad_before_opening_welfare(monkeypatch):
@@ -1669,6 +1710,33 @@ def test_soda_full_auto_keeps_task_order_gap_and_daily_stop(monkeypatch):
         'check-in', 'chest', 'shop', 'listen', 'flip-card', 'watch', 'ad',
     ]
     assert all(current - previous >= 30 for (_, previous), (_, current) in zip(starts, starts[1:]))
+
+
+def test_soda_full_auto_settles_pending_ad_before_scanning(monkeypatch):
+    end = toutiao_page(('广告', .16, .04), ('反馈继续观看×', .80, .055))
+    board = ocr.Screen(b'', 1080, 2400, [])
+    steps, waits = [], []
+    session = SimpleNamespace(shop_done_on=None, capture_in_app=lambda: end)
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: sum(waits)))
+    monkeypatch.setattr(progress, 'wait', lambda *args: waits.append(args[-1]))
+    monkeypatch.setattr(soda, 'report', lambda *_args, **_kwargs: None)
+
+    def settle(_session, *, initial):
+        assert initial is end
+        steps.append('settle')
+        return board
+
+    def scan(_session, key, top):
+        assert top is board
+        assert sum(waits) >= soda.FULL_AUTO_TASK_GAP
+        steps.append(key)
+        return soda.TaskAvailability(daily_done=True, done_text='明日再来'), None
+
+    monkeypatch.setattr(soda, '_settle_modals', settle)
+    monkeypatch.setattr(soda, '_start_fortune_task', lambda _session: board)
+    monkeypatch.setattr(soda, '_scan_full_auto_task', scan)
+    assert soda.run_full_auto(session) == 0
+    assert steps[:3] == ['settle', 'check-in', 'chest']
 
 
 def flip_board():
