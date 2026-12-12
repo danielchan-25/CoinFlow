@@ -122,6 +122,14 @@ class FlipEntryNotOpened(UnconfirmedAd):
         self.board = board
 
 
+class ShopOpened(Exception):
+    """全自动点击广告入口后，实际进入了逛街倒计时。"""
+
+    def __init__(self, screen: Screen) -> None:
+        super().__init__("「去完成」打开了逛街页，接续当前倒计时，下一轮重新检查看广告")
+        self.screen = screen
+
+
 class ShopDailyDone(Exception):
     """逛街任务今日已结束。"""
 
@@ -1808,7 +1816,8 @@ def _ad_returned_to_board(screen: Screen) -> bool:
 
 def _wait_for_coin_ad(session_obj: Session, screen: Screen | None, *, feed: bool, budget: float,
                       awaiting_new: bool, observe_time: Callable[[int], None],
-                      return_to_reward: bool = False, return_to_watch: bool = False) -> bool:
+                      return_to_reward: bool = False, return_to_watch: bool = False,
+                      allow_shop: bool = False) -> bool:
     """完成当前广告，False 表示用户要求的续看操作已发出。"""
     deadline = _task_time(session_obj) + budget
     transition_deadline = min(deadline, _task_time(session_obj) + (22 if return_to_watch else 12))
@@ -1860,6 +1869,12 @@ def _wait_for_coin_ad(session_obj: Session, screen: Screen | None, *, feed: bool
         if ocr.find(current, r"暂无(?:可用)?广告|广告(?:暂不可用|加载失败|次数已用完)",
                     (0.21, 0.79), (0.30, 0.75)) is not None:
             raise UnconfirmedAd("页面提示没有可播放的广告，保留当前页面")
+
+        # 福利页会在任务冷却结束时重新排序。只在首条广告尚未开始时核对实际落点。
+        if (allow_shop and not (awaiting_new or ad_seen or reward_popup or on_board)
+                and ocr.find(current, r"^逛街(?:得|赚|贝兼)金[币市]$", (0.20, 0.80), (0.08, 0.23))
+                and _shop_resume_screen(current)):
+            raise ShopOpened(current)
 
         if awaiting_new:
             if offer is None and (counting is not None or feed_ready):
@@ -2050,14 +2065,15 @@ def _wait_for_coin_ad(session_obj: Session, screen: Screen | None, *, feed: bool
 
 def _watch_ad(session_obj: Session, *, budget: float = 150,
               return_to_reward: bool = False, initial: Screen | None = None, feed: bool = False,
-              return_to_watch: bool = False) -> bool:
+              return_to_watch: bool = False, allow_shop: bool = False) -> bool:
     """广告页：等倒计时 → 点右上角 X → 处理「再看一个视频」/累计奖励。"""
     awaiting_new = False
     while True:
         with progress.ad_countdown(progress.APP_SODA, CURRENT_TASK, budget) as observe_time:
             if _wait_for_coin_ad(session_obj, initial, feed=feed, budget=budget,
                                 awaiting_new=awaiting_new, observe_time=observe_time,
-                                return_to_reward=return_to_reward, return_to_watch=return_to_watch):
+                                return_to_reward=return_to_reward, return_to_watch=return_to_watch,
+                                allow_shop=allow_shop):
                 return True
         initial, awaiting_new = None, True
 
@@ -2634,7 +2650,7 @@ def _run_coin_ad_task(session_obj: Session, key: str, *, entry: TaskEntry | None
     if entry is not None:
         page, button = entry
         session_obj.tap_line(button, page)
-        _watch_ad(session_obj)
+        _watch_ad(session_obj, allow_shop=key == "ad" and session_obj.shop_done_on != date.today())
         return
     initial = session_obj.capture_in_app()
     if not (_ad_session_screen(initial) or (key == "video" and _ad_feed_state(initial, focused=True) is not None)):
@@ -2801,6 +2817,11 @@ def _task_shop(session_obj: Session, *, entry: TaskEntry | None = None) -> str:
         screen = session_obj.capture_in_app()
         shop = _shop_frame(screen)
 
+    return _browse_shop(session_obj, screen, shop)
+
+
+def _browse_shop(session_obj: Session, screen: Screen, shop: ShopFrame | None) -> str:
+    """接续已打开的逛街页面，绝不重新查找或点击入口。"""
     deadline = _task_time(session_obj) + 150
     confirmed = False
     unknown_since = _task_time(session_obj)
@@ -3529,7 +3550,16 @@ def auto_run(session_obj: Session, key: str, *, new_round: bool = False,
                 elif item == "flip-card" and prepared is None and _flip_resume_screen(top):
                     note = AUTO_TASKS[item](session_obj)
                 elif prepared is not None:
-                    note = AUTO_TASKS[item](session_obj, entry=prepared[1])
+                    try:
+                        note = AUTO_TASKS[item](session_obj, entry=prepared[1])
+                    except ShopOpened as opened:
+                        report("full.ad.shop", str(opened), task=item)
+                        earning.finish(None, "skipped")
+                        item = "shop"
+                        name = TASKS[item].name
+                        set_task(name)
+                        earning = earnings.start("soda", name, before, task_key=item, serial=session_obj.adb.serial)
+                        note = _browse_shop(session_obj, opened.screen, _shop_frame(opened.screen))
                 else:
                     note = AUTO_TASKS[item](session_obj)
                 status = "complete"

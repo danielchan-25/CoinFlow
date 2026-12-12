@@ -942,6 +942,90 @@ def test_soda_shop_resume_requires_a_verified_floating_timer(monkeypatch):
     assert not soda._shop_resume_screen(toutiao_page(('来自抖音', .86, .63)))
 
 
+def test_soda_full_auto_ad_opens_shop_and_rechecks_ad_after_settlement(monkeypatch, recorded_countdowns):
+    board = soda_split_assets(('21428', .25, .192), ('看广告赚金币', .21, .625), ('去完成', .85, .637))
+    button = soda._fortune_row(board, 'ad').button
+    shopping = toutiao_page(('逛街得金币', .49, .124), ('浏览30秒可领50金币', .5, .189),
+                            ('26秒', .866, .767), ('立即购买', .8, .89))
+    reward = toutiao_page(('恭喜获得奖励', .50, .4), ('开心收下', .50, .57))
+    settled = soda_split_assets(('21478', .25, .192))
+    current = board
+    elapsed, taps, swipes, results, scans = [], [], [], [], []
+
+    def capture():
+        nonlocal current
+        if current is None:
+            current = shopping
+            return toutiao_page(('加载中', .5, .5))
+        return current
+
+    def tap(line, page):
+        nonlocal current
+        assert page is current
+        taps.append(line.text)
+        current = None if line is button else settled
+
+    def swipe(*args):
+        nonlocal current
+        assert current is shopping
+        swipes.append(sum(elapsed))
+        current = reward
+
+    def scan(_session, key, top):
+        if key == 'ad':
+            scans.append((top, sum(elapsed)))
+            if top is board:
+                return soda.TaskAvailability(button=button), (board, button)
+        if key == 'shop' and top is board:
+            return soda.TaskAvailability(cooldown=1), None
+        return soda.TaskAvailability(daily_done=True, done_text='已完成'), None
+
+    def start(app, name, before, *, task_key, serial):
+        return SimpleNamespace(finish=lambda after, status: results.append(
+            (task_key, before, after, status, sum(elapsed))))
+
+    app = SimpleNamespace(shop_done_on=None, capture_in_app=capture, coins=lambda: soda.coins_on(current),
+                          adb=SimpleNamespace(serial='test', swipe=swipe), check_foreground=lambda: None,
+                          profile=SimpleNamespace(swipe=lambda *args, **kw: (1, 2, 3, 4, 5)), tap_line=tap)
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: sum(elapsed), sleep=elapsed.append))
+    monkeypatch.setattr(progress, 'wait', lambda *args: elapsed.append(args[-1]))
+    monkeypatch.setattr(soda.earnings, 'start', start)
+    monkeypatch.setattr(soda, '_start_fortune_task', lambda _: current)
+    monkeypatch.setattr(soda, '_scan_full_auto_task', scan)
+    assert soda.run_full_auto(app) == 0
+    assert taps == ['去完成', '开心收下']
+    assert len(swipes) == 1 and swipes[0] >= 5 and set(recorded_countdowns) == {26}
+    assert [row[:4] for row in results] == [
+        ('ad', 21428, None, 'skipped'), ('shop', 21428, 21478, 'complete')]
+    assert [top for top, _ in scans] == [board, settled]
+    assert scans[1][1] >= results[-1][-1] + soda.FULL_AUTO_TASK_GAP
+
+
+@pytest.mark.parametrize('labels', [
+    [('立即购买', .8, .89), ('26秒', .866, .767)],
+    [('逛街得金币', .49, .124), ('剩余26秒', .5, .4)],
+    [('逛街得金币', .49, .124), ('26秒', .866, .767), ('广告', .14, .05)],
+])
+def test_soda_ad_does_not_scroll_on_ambiguous_shopping_page(monkeypatch, labels):
+    page = toutiao_page(*labels)
+    elapsed = []
+    app = SimpleNamespace(adb=None, capture_in_app=lambda: page)
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: sum(elapsed), sleep=elapsed.append))
+    with pytest.raises(soda.UnconfirmedAd, match='未确认有可播放|等待广告或视频结算超时'):
+        soda._wait_for_coin_ad(app, page, feed=False, budget=15, awaiting_new=False,
+                               observe_time=lambda _: None, allow_shop=True)
+
+
+def test_soda_ad_does_not_switch_to_shop_after_continuation(monkeypatch):
+    page = toutiao_page(('逛街得金币', .49, .124), ('26秒', .866, .767))
+    elapsed = []
+    app = SimpleNamespace(adb=None, capture_in_app=lambda: page)
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: sum(elapsed), sleep=elapsed.append))
+    with pytest.raises(soda.UnconfirmedAd, match='续看后未确认'):
+        soda._wait_for_coin_ad(app, page, feed=False, budget=15, awaiting_new=True,
+                               observe_time=lambda _: None, allow_shop=True)
+
+
 def test_soda_full_auto_resumes_stalled_last_second_without_reopening_shop(monkeypatch, recorded_countdowns):
     shopping = toutiao_page(('1秒', .865, .766), ('去观看', .50, .70), ('点击领券', .76, .18))
     reward = toutiao_page(('恭喜获取奖励', .5, .40), ('开心收下', .5, .59))
