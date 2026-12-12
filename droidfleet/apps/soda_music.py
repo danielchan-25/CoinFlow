@@ -2241,7 +2241,20 @@ def _listen_receipt_amount(screen: Screen) -> int | None:
     return amounts[0] if len(amounts) == 1 and amounts[0] > 0 else None
 
 
-def _finish_listen_reward(session_obj: Session, screen: Screen) -> tuple[Screen, int | None]:
+def _relocate_listen_row(session_obj: Session) -> Screen | None:
+    report("listen.relocate", "听歌档位移出当前画面，重新查找任务行核对状态")
+    found = _locate_entry(session_obj, "listen", row_only=True)
+    if found is None or not _listen_board(found[0]):
+        return None
+    page = found[0]
+    state = _full_auto_availability(_fortune_row(page, "listen"), "listen")
+    if state.daily_done or _pending_listen_tiers(page) or _listen_scroll_tiles(page):
+        return page
+    return None
+
+
+def _finish_listen_reward(session_obj: Session, screen: Screen,
+                          before: int | None = None) -> tuple[Screen, int | None]:
     if not (_reward_task(screen) == "listen" or _cumulative_reward(screen)):
         raise UnresolvedScreen("未读到听歌领奖弹窗")
 
@@ -2249,9 +2262,24 @@ def _finish_listen_reward(session_obj: Session, screen: Screen) -> tuple[Screen,
     pressed = False
     previous_controls = None
     receipt_amount = None
+    missing_row = False
     for attempt in range(8):
         if _listen_board(screen):
             return screen, receipt_amount
+        # 最后一档领完后任务可能移到列表下方。先排除动画和未关闭的弹窗。
+        if (pressed or watched) and _task_list_open(screen):
+            if missing_row:
+                after = coins_on(screen, retry_numbers=True)
+                if before is not None and after is not None and after > before:
+                    report("listen.credit", "听歌档位已移出当前画面，已在福利页核实余额增加")
+                    return screen, receipt_amount
+                relocated = _relocate_listen_row(session_obj)
+                if relocated is not None:
+                    return relocated, receipt_amount
+                break
+            missing_row = True
+        else:
+            missing_row = False
         if not pressed:
             if _cumulative_reward(screen):
                 claim = _reward_control(screen, HAPPY_CLAIM_RE)
@@ -2301,7 +2329,7 @@ def _finish_listen_reward(session_obj: Session, screen: Screen) -> tuple[Screen,
 def _listen_board(screen: Screen) -> bool:
     anchor = _tier_anchor(screen, "听歌")
     return (anchor is not None and any(word in anchor.text for word in ("金币", "金市", "最高"))
-            and _reward_task(screen) is None and not _cumulative_reward(screen)
+            and not _ad_session_screen(screen) and _reward_task(screen) is None and not _cumulative_reward(screen)
             and _reward_control(screen, HAPPY_CLAIM_RE) is None)
 
 
@@ -2343,6 +2371,10 @@ def _confirm_listen_tier(session_obj: Session, screen: Screen, original: Screen,
                         or (pending_before is not None and pending_after is not None and pending_after < pending_before)):
                     report("listen.tier.refresh", "已确认本档结算，原位置尚未刷新，继续检查其它档位")
                     return screen, after, True
+        elif before is not None and _task_list_open(screen):
+            after = coins_on(screen, retry_numbers=True)
+            if after is not None and after > before:
+                return screen, after, False
         if attempt < 4:
             time.sleep(0.65)
             screen = session_obj.capture_in_app()
@@ -2572,7 +2604,7 @@ def _task_listen(session_obj: Session, *, one_tier: bool = False) -> str:
             if _reward_task(screen) == "listen" or _cumulative_reward(screen):
                 break
             time.sleep(0.7)
-        screen, receipt_amount = _finish_listen_reward(session_obj, screen)
+        screen, receipt_amount = _finish_listen_reward(session_obj, screen, before)
         screen, after, stale_slot = _confirm_listen_tier(session_obj, screen, original, tile,
                                                        before=before, receipt_amount=receipt_amount)
         if stale_slot:
@@ -2585,6 +2617,14 @@ def _task_listen(session_obj: Session, *, one_tier: bool = False) -> str:
                visible_pending=len(_pending_listen_tiers(screen)), coins=after, delta=earned)
         if one_tier:
             return "已领取 1 个听歌档位，交接下一项任务"
+        if not _listen_board(screen):
+            relocated = _relocate_listen_row(session_obj)
+            if relocated is None:
+                break
+            screen = relocated
+        if _full_auto_availability(_fortune_row(screen, "listen"), "listen").daily_done:
+            report("listen.daily.done", "听歌任务显示「明日再来」，今日已完成")
+            break
     if one_tier and total == 0:
         raise TierNotReady("没有识别到「待领取」听歌档位")
     return f"共领取 {total} 个听歌档位" if total else "没有识别到「待领取」听歌档位"

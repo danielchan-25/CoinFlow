@@ -734,6 +734,85 @@ def test_soda_listen_full_auto_claims_one_tier_then_stops(monkeypatch):
     assert taps == [.24]
 
 
+def test_soda_full_auto_hands_off_when_last_listen_tier_moves_after_credit(monkeypatch):
+    first = soda_listen_board(10210, (.85, 720))
+    receipt = toutiao_page(('恭喜累计获得奖励', .50, .40), ('开心收下', .50, .57))
+    top = soda_split_assets(('11080', .25, .192), ('看视频赚金币', .28, .70), ('待领取', .85, .78))
+    top.lines = [line for line in top.lines if not line.text.startswith('听歌')]
+    frames = iter([first, receipt, top, top])
+    clicks, credits, outcomes = [], [], []
+    app = SimpleNamespace(adb=SimpleNamespace(serial='test'), capture_in_app=frames.__next__,
+                          tap_line=lambda line, page: clicks.append(line.text), coins=lambda: 11080)
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(soda.earnings, 'start', lambda *args, **kw: SimpleNamespace(
+        finish=lambda after, status: outcomes.append((after, status))))
+    monkeypatch.setattr(progress, 'coin_event', lambda task, amount: credits.append(amount))
+    button = ocr.Line('领金币', .85, .32, .10, .02)
+    assert soda.auto_run(app, 'listen', prepared=(first, (first, button)), one_tier=True) == 0
+    assert clicks == ['待领取', '开心收下']
+    assert credits == [870]
+    assert outcomes == [(11080, 'complete')]
+
+
+def test_soda_listen_relocates_daily_done_row_if_balance_is_unavailable(monkeypatch):
+    first = soda_listen_board(10210, (.85, 720))
+    receipt = toutiao_page(('恭喜累计获得奖励', .50, .40), ('开心收下', .50, .57))
+    top = toutiao_page(('福利中心', .29, .056), ('逛街赚金币', .27, .34))
+    done = toutiao_page(('福利中心', .29, .056), ('金币收益11080', .14, .103),
+                        ('听歌贝兼金币最高1848', .267, .593), ('明日再来', .116, .623),
+                        ('已领取', .852, .606), ('签到得金币', .216, .684))
+    frames = iter([first, receipt, top, top])
+    clicks, searches = [], []
+    app = SimpleNamespace(capture_in_app=frames.__next__, tap_line=lambda line, page: clicks.append(line.text))
+
+    def locate(session, key, *, row_only):
+        searches.append((key, row_only))
+        return done, soda._entry_anchor(done, key)
+
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(soda, '_locate_entry', locate)
+    assert soda._task_listen(app) == '共领取 1 个听歌档位'
+    assert searches == [('listen', True)]
+    assert clicks == ['待领取', '开心收下']
+
+
+def test_soda_listen_single_task_relocates_the_remaining_pending_tier(monkeypatch):
+    first = soda_listen_board(10210, (.85, 720))
+    receipt = toutiao_page(('恭喜累计获得奖励', .50, .40), ('开心收下', .50, .57))
+    top = toutiao_page(('福利中心', .29, .056), ('金币收益11080', .14, .103),
+                       ('看视频赚金币', .28, .34), ('待领取', .24, .415))
+    remaining = soda_listen_board(11080, (.39, 216), pending_coins=216)
+    done = soda_listen_board(11296, pending_coins=0)
+    frames = iter([first, receipt, top, top, receipt, done])
+    clicks = []
+    app = SimpleNamespace(capture_in_app=frames.__next__, tap_line=lambda line, page: clicks.append(line.x))
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(soda, '_locate_entry', lambda *args, **kw: (remaining, soda._entry_anchor(remaining, 'listen')))
+    assert soda._task_listen(app) == '共领取 2 个听歌档位'
+    assert clicks == [.85, .50, .39, .50]
+
+
+@pytest.mark.parametrize('state', ['unchanged', 'ad', 'popup', 'unknown'])
+def test_soda_listen_missing_row_requires_credit_or_a_verified_task_row(monkeypatch, state):
+    receipt = toutiao_page(('恭喜累计获得奖励', .50, .40), ('开心收下', .50, .57))
+    page = toutiao_page(('福利中心', .29, .056), ('金币收益10210', .14, .103))
+    if state == 'ad':
+        page = toutiao_page(('广告', .15, .05), ('福利中心', .29, .056),
+                            ('金币收益11080', .14, .103), ('听歌赚金币', .28, .34))
+    elif state == 'popup':
+        page = receipt
+    elif state == 'unknown':
+        page = toutiao_page(('金币收益11080', .14, .103))
+    clicks, searches = [], []
+    app = SimpleNamespace(capture_in_app=lambda: page, tap_line=lambda line, page: clicks.append(line.text))
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(soda, '_locate_entry', lambda session, key, **kwargs: searches.append(key))
+    with pytest.raises(soda.UnresolvedScreen, match='未确认返回档位'):
+        soda._finish_listen_reward(app, receipt, 10210)
+    assert searches == (['listen'] if state == 'unchanged' else [])
+    assert clicks == ['开心收下']
+
+
 def test_soda_listen_full_auto_skips_when_no_tier_is_ready(monkeypatch):
     board = soda_listen_board(9243)
     app = SimpleNamespace(capture_in_app=lambda: board, tap_line=lambda *_args: None)
