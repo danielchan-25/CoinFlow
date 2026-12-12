@@ -907,6 +907,80 @@ def test_soda_keeps_unconfirmed_offer_on_screen_when_crop_cannot_read_exit(monke
     assert now < 10
 
 
+@pytest.mark.parametrize('texts, seconds', [
+    (['1秒', '1秒', '1秒'], 1),
+    (['1 秒 1 秒 1 秒'], 1),
+    (['6秒', '1秒'], None),
+    (['1秒2秒1秒'], None),
+])
+def test_soda_shop_ocr_retries_an_isolated_timer_as_a_strip(monkeypatch, texts, seconds):
+    image = Image.new('RGB', (1080, 2400), 'white')
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((889, 1817, 935, 1860), fill=(248, 255, 163))
+    draw.rectangle((936, 1817, 983, 1860), fill=(251, 251, 137))
+    buffer = io.BytesIO()
+    image.save(buffer, format='PNG')
+    page = toutiao_page(('来自斗音', .865, .628), png=buffer.getvalue())
+    widths = []
+
+    def recognize(mask, scale, *, border):
+        widths.append(mask.width)
+        return [] if len(widths) == 1 else [{'text': text} for text in texts]
+
+    monkeypatch.setattr(soda, '_zoomed_ocr', recognize)
+    assert soda._shop_frame(page) == soda.ShopFrame(seconds, badge_visible=True)
+    assert widths == [94, 282]
+
+
+def test_soda_shop_resume_requires_a_verified_floating_timer(monkeypatch):
+    assert not soda._shop_resume_screen(toutiao_page(('剩余 1 秒', .5, .4)))
+    assert not soda._shop_resume_screen(toutiao_page(('来自斗音', .865, .628)))
+    assert not soda._shop_resume_screen(toutiao_page(('广告', .14, .05), ('1秒', .86, .76)))
+    assert not soda._shop_resume_screen(toutiao_page(('福利中心', .29, .056),
+                                                    ('金币收益17024', .2, .1), ('1秒', .86, .76)))
+    monkeypatch.setattr(soda, '_shop_badge', lambda _: soda.ShopFrame(badge_visible=True, daily_done=True))
+    assert not soda._shop_resume_screen(toutiao_page(('来自抖音', .86, .63)))
+
+
+def test_soda_full_auto_resumes_stalled_last_second_without_reopening_shop(monkeypatch, recorded_countdowns):
+    shopping = toutiao_page(('1秒', .865, .766), ('去观看', .50, .70), ('点击领券', .76, .18))
+    reward = toutiao_page(('恭喜获取奖励', .5, .40), ('开心收下', .5, .59))
+    board = soda_split_assets(('17024', .25, .192))
+    current = shopping
+    elapsed, swipes, taps, outcomes, scans = [], [], [], [], []
+
+    def swipe(*args):
+        nonlocal current
+        swipes.append(sum(elapsed))
+        current = reward
+
+    def tap(line, page):
+        nonlocal current
+        taps.append(line.text)
+        current = board
+
+    def scan(session, key, top):
+        assert top is board
+        scans.append((key, sum(elapsed)))
+        return soda.TaskAvailability(daily_done=True, done_text='明日再来'), None
+
+    app = SimpleNamespace(shop_done_on=None, capture_in_app=lambda: current, coins=lambda: soda.coins_on(current),
+                          adb=SimpleNamespace(serial='test', swipe=swipe), check_foreground=lambda: None,
+                          profile=SimpleNamespace(swipe=lambda *args, **kwargs: (1, 2, 3, 4, 5)), tap_line=tap)
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: sum(elapsed), sleep=elapsed.append))
+    monkeypatch.setattr(progress, 'wait', lambda *args: elapsed.append(args[-1]))
+    monkeypatch.setattr(soda.earnings, 'start', lambda *args, **kw: SimpleNamespace(
+        finish=lambda after, status: outcomes.append((after, status, sum(elapsed)))))
+    monkeypatch.setattr(soda, '_start_fortune_task', lambda _: current)
+    monkeypatch.setattr(soda, '_scan_full_auto_task', scan)
+    assert soda.run_full_auto(app) == 0
+    assert swipes == [5.0]
+    assert set(recorded_countdowns) == {1}
+    assert taps == ['开心收下']
+    assert len(outcomes) == 1 and outcomes[0][:2] == (17024, 'complete')
+    assert scans[0][0] == 'check-in' and scans[0][1] - outcomes[0][2] >= soda.FULL_AUTO_TASK_GAP
+
+
 @pytest.mark.parametrize('subtitle, count, done', [
     ('可获得72金币', None, False),
     ('已完成14/15次', 14, False),

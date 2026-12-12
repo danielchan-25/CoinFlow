@@ -2661,11 +2661,13 @@ SHOP_DONE_BANNER_RE = r"^已领完(?:今天|今日)(?:全部)?金币[，,]?\s*�
 SHOP_DAILY_DONE_NOTE = "逛街今日奖励已领完，跳过本项"
 
 
-def _shop_clock(screen: Screen) -> int | None:
+def _shop_clock(screen: Screen, *, badge_only: bool = False) -> int | None:
     # 逛街视频流的悬浮计时器只有「28秒」一类的短文字。
     badges = ocr.find_all(screen, r"^\d{1,3}\s*秒$", (0.78, 0.96), (0.68, 0.86))
     if len(badges) == 1:
         return int(re.match(r"\d+", badges[0].text.strip())[0])
+    if badge_only:
+        return None
     for line in screen.lines:
         match = re.fullmatch(r"(?:再逛|倒计时|剩余|还需(?:浏览|逛)?)\s*[:：]?\s*(\d{1,3})\s*秒",
                              line.text.strip())
@@ -2679,6 +2681,17 @@ class ShopFrame:
     seconds: int | None = None
     badge_visible: bool = False
     daily_done: bool = False
+
+
+def _read_shop_timer(lines: list[dict]) -> ShopFrame | None:
+    texts = [safety.normalize(item["text"]) for item in lines]
+    if any(re.fullmatch(DAILY_DONE_RE, text) for text in texts):
+        return ShopFrame(badge_visible=True, daily_done=True)
+    hits = {int(match[1]) for text in texts
+            if (match := re.fullmatch(r"(\d{1,3})秒(?:\1秒){0,2}", text))}
+    if len(hits) == 1:
+        return ShopFrame(hits.pop(), badge_visible=True)
+    return None
 
 
 def _shop_badge(screen: Screen) -> ShopFrame | None:
@@ -2713,17 +2726,19 @@ def _shop_badge(screen: Screen) -> ShopFrame | None:
             return None
         mask = band.convert("L").point(lambda value: 255 if value >= 128 else 0)
         scale = max(3, round(9600 / height))
-        lines = _zoomed_ocr(mask, scale, border=26)
+        result = _read_shop_timer(_zoomed_ocr(mask, scale, border=26))
+        if result is not None:
+            return result
+        # Windows OCR 有时忽略孤立的「1秒」。横排同一标签，保留字符间距。
+        strip = Image.new("L", (mask.width * 3, mask.height), 255)
+        for index in range(3):
+            strip.paste(mask, (index * mask.width, 0))
+        return _read_shop_timer(_zoomed_ocr(strip, scale, border=26)) or ShopFrame(badge_visible=True)
     except (ImportError, OSError, ValueError):
         return None
-    if any(re.fullmatch(DAILY_DONE_RE, item["text"].strip()) for item in lines):
-        return ShopFrame(badge_visible=True, daily_done=True)
-    hits = {int(match[1]) for item in lines
-            if (match := re.fullmatch(r"(\d{1,3})\s*秒", item["text"].strip()))}
-    return ShopFrame(hits.pop() if len(hits) == 1 else None, badge_visible=True)
 
 
-def _shop_frame(screen: Screen) -> ShopFrame | None:
+def _shop_frame(screen: Screen, *, resuming: bool = False) -> ShopFrame | None:
     if (_ad_returned_to_board(screen) or _ad_feed_state(screen) is not None or _ad_offer(screen) is not None
             or ocr.find(screen, r"^去逛街$", (0.65, 0.98), (0.14, 0.90)) is not None):
         return None
@@ -2731,7 +2746,8 @@ def _shop_frame(screen: Screen) -> ShopFrame | None:
     if title is not None and (ocr.find(screen, DAILY_DONE_RE, (0.81, 0.93), (0.745, 0.79))
                               or ocr.find(screen, SHOP_DONE_BANNER_RE, (0.20, 0.80), (0.13, 0.27))):
         return ShopFrame(badge_visible=True, daily_done=True)
-    seconds = _shop_clock(screen)
+    # 恢复任务时只认悬浮计时器，避免把其他页面的「剩余 N 秒」当成逛街。
+    seconds = _shop_clock(screen, badge_only=resuming)
     if seconds is not None:
         return ShopFrame(seconds, badge_visible=True)
     badge = _shop_badge(screen)
@@ -2739,9 +2755,16 @@ def _shop_frame(screen: Screen) -> ShopFrame | None:
         return badge
     if ocr.find(
         screen, r"逛街(?:赚|得|看广告)|^商品(?:列表|详情)?$|^立即购买$|^任务面板$",
-    ) or (badge is not None and ocr.find(screen, r"来自抖音|人观看")):
+    ) or (badge is not None and ocr.find(screen, r"来自[抖斗]音|人观看")):
         return badge if badge is not None else ShopFrame()
     return None
+
+
+def _shop_resume_screen(screen: Screen) -> bool:
+    if _ad_session_screen(screen) or _reward_task(screen) is not None:
+        return False
+    shop = _shop_frame(screen, resuming=True)
+    return shop is not None and shop.badge_visible and not shop.daily_done
 
 
 def _mark_shop_daily_done(session_obj: Session) -> None:
@@ -3483,6 +3506,8 @@ def auto_run(session_obj: Session, key: str, *, new_round: bool = False,
                     # 听歌广告或已打开的签到卡要交给对应任务，不能在这里按返回。
                     if item == "listen" and _listen_resume_screen(current):
                         top = current
+                    elif item == "shop" and _shop_resume_screen(current):
+                        top = current
                     elif item == "check-in" and _check_in_card(current):
                         top = current
                     elif item == "flip-card" and _flip_resume_screen(current):
@@ -3656,6 +3681,14 @@ def run_full_auto(session_obj: Session) -> int:
             if _pending_full_auto_reward(opening):
                 opening = _settle_between_tasks(session_obj, opening)
                 next_start_at = time.monotonic() + FULL_AUTO_TASK_GAP
+            if _shop_resume_screen(opening) and "shop" not in daily_done:
+                report("full.shop.resume", "已确认逛街倒计时标签，继续上次未结算的逛街任务")
+                if auto_run(session_obj, "shop"):
+                    report("full.error", "逛街奖励未确认，停止全自动", task=FULL_AUTO_LABEL, level="warn")
+                    return 1
+                next_start_at = time.monotonic() + FULL_AUTO_TASK_GAP
+                check_at["shop"] = next_start_at
+                set_task(FULL_AUTO_LABEL)
             if (_reward_task(opening) == "flip-card" and "flip-card" not in daily_done
                     and time.monotonic() >= check_at.get("flip-card", 0)):
                 report("full.flip.resume", "翻卡弹窗仍在，先完成当前翻卡")
