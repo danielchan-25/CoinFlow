@@ -159,10 +159,46 @@ def _zoomed_ocr(mask, scale: int, *, border: int) -> list[dict]:
     return _read_ocr_png(output.getvalue(), patch.size, "ocr")
 
 
+def _split_asset_label(screen: Screen) -> Line | None:
+    """新版展开卡片左右分列，折叠栏没有下方的提现入口或上方的加速说明。"""
+    gold = ocr.find(screen, r"^金币收[益盖]", (0.13, 0.37), (0.135, 0.20))
+    cash = ocr.find(screen, r"^现金收[益盖]", (0.63, 0.87), (0.135, 0.20))
+    if gold is None or cash is None or abs(gold.y - cash.y) > 0.018:
+        return None
+    withdraw = ocr.find(screen, r"^去提现", (gold.x - 0.09, gold.x + 0.09), (gold.y + 0.045, gold.y + 0.105))
+    if withdraw or ocr.find(screen, r"金币.*倍加速中", (0.1, 0.7), (gold.y - 0.08, gold.y - 0.02)):
+        return gold
+    return None
+
+
+def _asset_card_crop(page: Screen) -> Screen:
+    bounds = (round(0.035 * page.width), round(0.095 * page.height),
+              round(0.965 * page.width), round(0.27 * page.height))
+    return Screen(page.png, page.width, page.height, ocr.read_crop(page, bounds))
+
+
 def coins_on(screen: Screen, *, retry_numbers: bool = False) -> Optional[int]:
     center = any(line.text == "福利中心" and line.y < 0.13 for line in screen.lines)
+    if not center:
+        return None
     labels = [line for line in screen.lines if line.text.startswith("金币收益") and line.y < 0.32]
-    if not center or len(labels) != 1:
+    if len(labels) > 1:
+        return None
+    # 标题旁的问号可能被识别为 0，金额只取左栏标题下方的唯一数字。
+    split = _split_asset_label(screen)
+    focused = None
+    if split is None and retry_numbers and (not labels or 0.135 <= labels[0].y <= 0.20):
+        focused = _asset_card_crop(screen)
+        split = _split_asset_label(focused)
+    if split is not None:
+        pattern = r"^(?:[0-9]+|[0-9]{1,3}(?:[,，][0-9]{3})+)$"
+        column = (split.x - 0.09, split.x + 0.09)
+        row = (split.y + 0.012, split.y + 0.055)
+        amounts = ocr.find_all(screen, pattern, column, row)
+        if not amounts and retry_numbers:
+            amounts = ocr.find_all(focused or _asset_card_crop(screen), pattern, column, row)
+        return int(re.sub("[,，]", "", amounts[0].text)) if len(amounts) == 1 else None
+    if not labels:
         return None
     label = labels[0]
     compact = re.fullmatch(r"金币收益[:：]?\s*([0-9]+|[0-9]{1,3}(?:[,，][0-9]{3})+)", label.text)
@@ -1283,6 +1319,8 @@ def _fortune_list_position(page: Screen) -> tasklist.Fingerprint:
 
 def _fortune_list_top(page: Screen) -> bool:
     def asset_card(view: Screen) -> tuple[bool, bool]:
+        if _split_asset_label(view) is not None:
+            return True, False
         title = ocr.find(view, r"^我的资产[，,。]?$", (0.04, 0.50), (0.105, 0.16))
         gold = ocr.find(view, r"^金币收[益盖]", (0.04, 0.35), (0.17, 0.25))
         cash = ocr.find(view, r"^现金收[益盖]", (0.33, 0.70), (0.17, 0.25))
@@ -1296,11 +1334,8 @@ def _fortune_list_top(page: Screen) -> bool:
         return True
 
     # 折叠后的余额栏仍有金币和现金标签。只补读展开资产卡的位置。
-    bounds = (round(0.035 * page.width), round(0.105 * page.height),
-              round(0.965 * page.width), round(0.25 * page.height))
-    lines = ocr.read_crop(page, bounds)
-    if lines:
-        focused = Screen(page.png, page.width, page.height, lines)
+    focused = _asset_card_crop(page)
+    if focused.lines:
         matched, crop_expanded = asset_card(focused)
         if matched or crop_expanded:
             run_log.event("task.list.top.ocr", source="asset_card_crop")

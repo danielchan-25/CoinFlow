@@ -631,6 +631,62 @@ def test_soda_listen_reward_watches_the_dialog_button(monkeypatch):
     assert taps == ['看广告再领120金币']
 
 
+def soda_split_assets(*extra):
+    return toutiao_page(
+        ('福利中心', .29, .056), ('金币收益O', .25, .160), ('现金收益', .75, .160),
+        ('去提现》', .25, .233), ('2590', .75, .192), ('做任务赚金币', .20, .291),
+        ('听歌贝兼金币', .26, .338), ('逛街贝兼金币', .27, .534), *extra,
+    )
+
+
+def test_soda_rewind_confirms_split_assets_before_full_auto_scan():
+    page = soda_split_assets(('8140', .25, .192), ('去逛街', .85, .547))
+    swipes = []
+    app = SimpleNamespace(capture_in_app=lambda: page, scroll=lambda **kw: swipes.append(kw['down']))
+    top = soda._start_fortune_task(app)
+    assert swipes == [False]
+    assert soda.coins_on(top, retry_numbers=True) == 8140
+    state, entry = soda._scan_full_auto_task(app, 'shop', top)
+    assert entry is not None and state.button.text == '去逛街'
+
+
+def test_soda_split_assets_partial_ocr_and_ambiguous_amounts(monkeypatch):
+    page = soda_split_assets()
+    focused = soda_split_assets(('8,140', .25, .192))
+    monkeypatch.setattr(ocr, 'read_crop', lambda *_: focused.lines)
+    assert soda.coins_on(page) is None
+    assert soda.coins_on(page, retry_numbers=True) == 8140
+    incomplete = toutiao_page(('福利中心', .29, .056), ('听歌赚金币', .25, .338))
+    assert soda._fortune_list_top(incomplete)
+    assert soda.coins_on(incomplete, retry_numbers=True) == 8140
+    ambiguous = soda_split_assets(('80', .23, .192), ('90', .28, .192))
+    assert soda.coins_on(ambiguous, retry_numbers=True) is None
+
+
+def test_soda_split_assets_accepts_acceleration_banner_when_control_is_missing():
+    page = toutiao_page(('福利中心', .29, .056), ('金币1.2倍加速中', .35, .113),
+                        ('金币收益0', .25, .160), ('现金收益', .75, .160), ('8140', .25, .192))
+    assert soda._fortune_list_top(page)
+    assert soda.coins_on(page) == 8140
+
+
+def test_soda_rewind_rejects_stationary_collapsed_header_and_reward_overlay():
+    collapsed = toutiao_page(('福利中心', .29, .056), ('金币收益8140', .25, .105),
+                             ('现金收益', .75, .105), ('翻卡赢金币', .25, .45), ('看视频赚金币', .25, .65))
+    app = SimpleNamespace(capture_in_app=lambda: collapsed, scroll=lambda **kw: None)
+    with pytest.raises(soda.UnconfirmedAd, match='初始位置'):
+        soda._rewind_fortune(app, collapsed)
+    assert soda.coins_on(collapsed) == 8140
+    assert not soda._task_list_open(soda_split_assets(('恭喜累计获得奖励', .5, .4)))
+
+
+def test_soda_original_asset_card_still_reads_amount_above_label():
+    page = toutiao_page(('福利中心', .29, .056), ('我的资产', .18, .13),
+                        ('金币收益', .15, .207), ('9243', .15, .177), ('现金收益', .51, .207))
+    assert soda._fortune_list_top(page)
+    assert soda.coins_on(page) == 9243
+
+
 def soda_listen_board(balance, *tiles, pending_coins=1704):
     labels = [('福利中心', .29, .056), ('金币收益', .15, .207), (str(balance), .15, .177),
               ('听歌赚金币', .28, .314), (f'还有{pending_coins}金币待领取，今日有效', .28, .344)]
