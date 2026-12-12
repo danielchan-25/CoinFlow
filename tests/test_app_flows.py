@@ -1847,8 +1847,9 @@ def test_soda_full_auto_keeps_task_order_gap_and_daily_stop(monkeypatch):
     assert all(current - previous >= 30 for (_, previous), (_, current) in zip(starts, starts[1:]))
 
 
-def test_soda_full_auto_settles_pending_ad_before_scanning(monkeypatch):
-    end = toutiao_page(('广告', .16, .04), ('反馈继续观看×', .80, .055))
+@pytest.mark.parametrize('label', ['反馈继续观看×', '14秒后可领奖励'])
+def test_soda_full_auto_settles_pending_ad_before_scanning(monkeypatch, label):
+    end = toutiao_page(('广告', .16, .04), (label, .80, .055))
     board = ocr.Screen(b'', 1080, 2400, [])
     steps, waits = [], []
     session = SimpleNamespace(shop_done_on=None, capture_in_app=lambda: end)
@@ -1872,6 +1873,94 @@ def test_soda_full_auto_settles_pending_ad_before_scanning(monkeypatch):
     monkeypatch.setattr(soda, '_scan_full_auto_task', scan)
     assert soda.run_full_auto(session) == 0
     assert steps[:3] == ['settle', 'check-in', 'chest']
+
+
+def test_soda_full_auto_settles_ad_between_flip_and_watch_without_replaying_flip(monkeypatch):
+    board = soda_split_assets(('12889', .25, .192))
+    transition = toutiao_page(('正在加载', .5, .5))
+    ad = toutiao_page(('广告', .16, .04), ('14秒后可领奖励', .80, .05))
+    end = toutiao_page(('广告', .16, .04), ('反馈继续观看×', .80, .055))
+    offer = toutiao_page(('再看一个视频额外获得', .50, .38), ('+50金币', .50, .44),
+                         ('领取奖励', .50, .53), ('坚持退出', .50, .59))
+    receipt = toutiao_page(('恭喜累计获得奖励', .50, .40), ('开心收下', .50, .57))
+    frames = iter(())
+    actions, starts, gaps, elapsed = [], [], [], []
+    button = ocr.Line('去翻卡', .85, .42, .10, .02)
+    app = SimpleNamespace(adb=SimpleNamespace(), shop_done_on=None, capture_in_app=lambda: next(frames, board),
+                          tap_line=lambda line, page: actions.append(line.text))
+
+    def scan(session, key, top):
+        assert top is board
+        if key in ('flip-card', 'watch') and key not in starts:
+            return soda.TaskAvailability(button=button), (board, button)
+        return soda.TaskAvailability(daily_done=True, done_text='明日再来'), None
+
+    def execute(session, key, **kwargs):
+        nonlocal frames
+        starts.append(key)
+        if key == 'flip-card':
+            frames = iter((transition, ad, ad, end, offer, receipt, receipt, board))
+        if key == 'watch':
+            assert gaps == [soda.FULL_AUTO_TASK_GAP, soda.FULL_AUTO_TASK_GAP]
+        return 0
+
+    def wait(*args):
+        gaps.append(args[-1])
+        elapsed.append(args[-1])
+
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: sum(elapsed), sleep=elapsed.append))
+    monkeypatch.setattr(soda, '_rewind_fortune', lambda session, page: page)
+    monkeypatch.setattr(soda, '_scan_full_auto_task', scan)
+    monkeypatch.setattr(soda, 'auto_run', execute)
+    monkeypatch.setattr(progress, 'ad_countdown', lambda *_: nullcontext(lambda seconds: actions.append(seconds)))
+    monkeypatch.setattr(progress, 'wait_observed_ad', lambda *args: elapsed.append(args[-1]))
+    monkeypatch.setattr(progress, 'wait', wait)
+    assert soda.run_full_auto(app) == 0
+    assert starts == ['flip-card', 'watch']
+    assert actions == [14, '×', '坚持退出', '开心收下']
+
+
+@pytest.mark.parametrize('verified', [True, False])
+def test_soda_between_tasks_auto_closed_ad_needs_two_verified_board_frames(monkeypatch, verified):
+    board = soda_split_assets(('12889', .25, .192))
+    ad = toutiao_page(('广告', .16, .04), ('14秒后可领奖励', .8, .05))
+    frames = iter((board, board, board if verified else ad))
+    session = SimpleNamespace(adb=SimpleNamespace(), capture_in_app=frames.__next__)
+    elapsed = []
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: sum(elapsed), sleep=elapsed.append))
+    monkeypatch.setattr(progress, 'ad_countdown', lambda *_: nullcontext(lambda _: None))
+    monkeypatch.setattr(progress, 'wait_observed_ad', lambda *args: elapsed.append(args[-1]))
+    if verified:
+        assert soda._settle_between_tasks(session, ad) is board
+    else:
+        with pytest.raises(soda.UnconfirmedAd, match='未确认本次广告'):
+            soda._settle_between_tasks(session, ad)
+
+
+def test_soda_full_auto_recovers_receipt_but_preserves_unknown_screen(monkeypatch):
+    board = soda_split_assets(('12889', .25, .192))
+    receipt = toutiao_page(('恭喜累计获得奖励', .5, .40), ('开心收下', .5, .57))
+    unknown = toutiao_page(('点击进入直播间', .5, .5))
+    clicks = []
+    frames = iter([receipt, receipt, receipt, toutiao_page(), board, board])
+    app = SimpleNamespace(capture_in_app=frames.__next__, tap_line=lambda line, page: clicks.append(line.text))
+    monkeypatch.setattr(soda, '_rewind_fortune', lambda session, page: page)
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(progress, 'wait', lambda *_: None)
+    assert soda._start_full_auto_task(app) is board
+    app.capture_in_app = iter((receipt, receipt, unknown)).__next__
+    with pytest.raises(soda.UnconfirmedAd):
+        soda._start_full_auto_task(app)
+    assert clicks == ['开心收下']
+
+
+def test_soda_handoff_rechecks_transient_ad_without_replaying_inputs(monkeypatch):
+    board = soda_split_assets(('12889', .25, .192))
+    ad = toutiao_page(('广告', .16, .04), ('14秒后可领奖励', .8, .05))
+    frames = iter((toutiao_page(), ad, board, board))
+    app = SimpleNamespace(capture_in_app=frames.__next__)
+    monkeypatch.setattr(soda, '_rewind_fortune', lambda session, page: page)
+    assert soda._start_full_auto_task(app) is board
 
 
 def flip_board():

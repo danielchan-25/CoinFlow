@@ -3574,6 +3574,47 @@ def auto_run(session_obj: Session, key: str, *, new_round: bool = False,
     return 1 if failures else 0
 
 
+def _pending_full_auto_reward(screen: Screen) -> bool:
+    """任务交接时，普通广告不能当作尚未完成的翻卡。"""
+    return (_reward_task(screen) is None
+            and (_ad_session_screen(screen) or _cumulative_reward(screen)))
+
+
+def _settle_between_tasks(session_obj: Session, screen: Screen) -> Screen:
+    report("full.ad.resume", "任务间发现待结算广告或奖励，先处理当前页面")
+    try:
+        return _settle_modals(session_obj, initial=screen)
+    except UnconfirmedAd:
+        # 插入的广告有时自行关闭，未经过关闭按钮。此处只核实能否继续巡检，
+        # 不把返回福利页当成上一个任务或下一个任务的到账凭据。
+        if not _task_list_open(session_obj.capture_in_app()):
+            raise
+        time.sleep(0.6)
+        board = session_obj.capture_in_app()
+        if not _task_list_open(board):
+            raise
+        report("full.ad.return", "已连续两次确认回到福利页，插入广告收益未确认")
+        return board
+
+
+def _start_full_auto_task(session_obj: Session) -> Screen:
+    try:
+        return _start_fortune_task(session_obj)
+    except UnconfirmedAd:
+        # 等待间隔结束后，广告可能刚好在两次截图之间打开。只重试准备步骤一次。
+        current = session_obj.capture_in_app()
+        if _pending_full_auto_reward(current):
+            board = _settle_between_tasks(session_obj, current)
+            if not _task_list_open(board):
+                time.sleep(0.6)
+                if not _task_list_open(session_obj.capture_in_app()):
+                    raise UnconfirmedAd("任务间广告处理后未确认福利页，保留当前画面")
+            progress.wait(progress.APP_SODA, FULL_AUTO_LABEL, "等待下一项任务", FULL_AUTO_TASK_GAP)
+        elif not _task_list_open(current):
+            raise
+    return _start_fortune_task(session_obj)
+
+
 def run_full_auto(session_obj: Session) -> int:
     """反复按指定顺序巡检，每次任务结算后至少间隔 30 秒。"""
     completion_tasks = set(FULL_AUTO_COMPLETION_TASKS)
@@ -3612,12 +3653,10 @@ def run_full_auto(session_obj: Session) -> int:
                 daily_done.add("shop")
             set_task(FULL_AUTO_LABEL)
             opening = session_obj.capture_in_app()
-            if (_ad_header(opening) and _ad_end_badge(opening.lines) is not None
-                    and _reward_task(opening) != "flip-card"):
-                report("full.ad.resume", "发现上次留下的广告结束页，先完成结算")
-                opening = _settle_modals(session_obj, initial=opening)
+            if _pending_full_auto_reward(opening):
+                opening = _settle_between_tasks(session_obj, opening)
                 next_start_at = time.monotonic() + FULL_AUTO_TASK_GAP
-            if (_flip_resume_screen(opening) and "flip-card" not in daily_done
+            if (_reward_task(opening) == "flip-card" and "flip-card" not in daily_done
                     and time.monotonic() >= check_at.get("flip-card", 0)):
                 report("full.flip.resume", "翻卡弹窗仍在，先完成当前翻卡")
                 outcome = auto_run(session_obj, "flip-card", resume_full_flip=True)
@@ -3643,7 +3682,9 @@ def run_full_auto(session_obj: Session) -> int:
                     progress.wait(progress.APP_SODA, FULL_AUTO_LABEL, "等待下一项任务", remaining)
                 if datetime.now().date() != day:
                     break
-                top = _start_fortune_task(session_obj)
+                top = _start_full_auto_task(session_obj)
+                if datetime.now().date() != day:
+                    break
                 if session_obj.shop_done_on == day:
                     daily_done.add("shop")
                 if key in daily_done:
