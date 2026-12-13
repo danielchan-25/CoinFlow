@@ -3940,8 +3940,17 @@ def _ad_header_detail(screen: Screen) -> Screen:
     return focused
 
 
+def _ad_trailing_cross(screen: Screen, line: ScreenText, label: str = "×") -> ScreenText:
+    """头像、人数或领取文字可能和 × 合并，只取整行最右侧的小方块。"""
+    width = min(line.bounds[2], line.bounds[3] * screen.height / screen.width, .032)
+    height = width * screen.width / screen.height
+    return ScreenText(label, (line.max_x - width, line.y - height / 2, width, height))
+
+
 def _ad_overlay_close(screen: Screen, *, live_hint: bool = False) -> ScreenText | None:
     """只在已辨认的广告详情页或直播间定位右上角关闭控件。"""
+    from droidfleet import safety
+
     if (screen.width >= screen.height or screen.task_page() or screen.ad_badge() is not None
             or _ad_offer_present(screen) or _accumulated_reward(screen) or _chest_reward_panel(screen)):
         return None
@@ -3950,25 +3959,32 @@ def _ad_overlay_close(screen: Screen, *, live_hint: bool = False) -> ScreenText 
     if not detail and not header & {"广告", "广告反馈"}:
         return None
     hits = []
+    merged = []
     for line in screen.lines:
         if not (.028 <= line.y <= .115 and .90 <= line.max_x <= 1):
             continue
-        text = re.sub(r"\s+", "", line.text)
+        text = safety.normalize(line.text)
         if re.fullmatch(r"关闭(?:广告|直播间)?", text) and line.min_x >= .79:
             hits.append(line)
         elif re.fullmatch(r"(?:更多直播|[\d.万千]+(?:人观看|观看|人在线)?)?[×✕✖xX]", text):
-            _, y, w, h = line.bounds
-            width = min(w, h * screen.height / screen.width, .045)
-            hits.append(ScreenText("×", (line.max_x - width, y, width, h)))
+            hits.append(_ad_trailing_cross(screen, line))
+        elif detail and line.bounds[2] > .12 and re.fullmatch(r"[^\u4e00-\u9fff]{1,16}[×✕✖xX]", text):
+            merged.append(line)
     if hits:
         # 局部和整屏 OCR 可能给出同一控件的两份结果，位置不一致时不点。
         first = hits[0]
         return first if all(abs(line.x - first.x) < .025 and abs(line.y - first.y) < .012
                             for line in hits) else None
     if screen.png and detail:
+        # 头像偶尔被读成杂符号。仅在寻找真实交叉笔画时排除该行，其他文字仍遮挡点击。
+        visual = screen
+        if merged:
+            visual = copy(screen)
+            visual.lines = [line for line in screen.lines if line not in merged]
         for near_y in (.051, .064, .077):
-            point = close_icon((.944, near_y), screen)
-            if point is not None:
+            point = close_icon((.944, near_y), visual)
+            if point is not None and (not merged or any(
+                    0 <= line.max_x - point[0] <= .032 and line.min_y <= point[1] <= line.max_y for line in merged)):
                 x, y = point
                 dy = .011 * screen.width / screen.height
                 return ScreenText("×", (x - .011, y - dy, .022, 2 * dy))
@@ -3977,12 +3993,19 @@ def _ad_overlay_close(screen: Screen, *, live_hint: bool = False) -> ScreenText 
 
 def _ad_success_control(screen: Screen) -> ScreenText | None:
     badge = screen.ad_badge()
-    if badge is None or not screen.ad_finished():
+    if (badge is None or not screen.ad_finished() or _ad_offer_present(screen)
+            or _accumulated_reward(screen) or _chest_reward_panel(screen)):
         return None
     text = badge.text.strip()
+    if badge.max_x >= .88 and re.search(r"领取成功\s*[×✕✖xX]$", text):
+        return _ad_trailing_cross(screen, badge, "领取成功旁的×")
+    crosses = [line for line in screen.lines if re.fullmatch(r"[×✕✖xX]", line.text.strip())
+               and line.x >= .88 and 0 <= line.min_x - badge.max_x <= .09 and abs(line.y - badge.y) <= .015]
+    if len(crosses) == 1:
+        return _ad_trailing_cross(screen, crosses[0], "领取成功旁的×")
     x, y, width, height = badge.bounds
     start = text.index("领取成功")
-    # 同行可能带「反馈」和尾部 ×，只保留成功文字范围。
+    # 旧版广告没有独立的关闭键，保留领取成功文字入口。
     unit = width / len(text)
     return ScreenText("领取成功", (x + start * unit, y, 4 * unit, height))
 

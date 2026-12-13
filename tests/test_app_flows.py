@@ -2043,7 +2043,7 @@ def test_douyin_chest_closes_extra_page_then_reads_success_and_balance(monkeypat
     monkeypatch.setattr(douyin, 'input_cmd', lambda *a: pytest.fail('不应盲按返回'))
     result = douyin._watch_ad_rewards(start, return_to_chest=True)
     assert result is board and result.balance() == 5249
-    assert actions == ([] if overlay_first else ['领取成功']) + ['关闭直播', '领取成功']
+    assert actions == ([] if overlay_first else ['领取成功旁的×']) + ['关闭直播', '领取成功旁的×']
     assert recorded_countdowns == [28]
 
 
@@ -2072,7 +2072,7 @@ def test_douyin_chest_rechecks_live_hint_and_cropped_timer_before_success(monkey
     monkeypatch.setattr(douyin, 'tap_bounds', lambda bounds, page, *a, **kw: clicks.append(page))
     monkeypatch.setattr(douyin, 'tap_text', lambda button, page: clicks.append(button.text))
     assert douyin._watch_ad_rewards(start, return_to_chest=True) is board
-    assert clicks == [live, '领取成功']
+    assert clicks == [live, '领取成功旁的×']
     assert recorded_countdowns == [28, 5]
 
 
@@ -2111,7 +2111,63 @@ def test_douyin_chest_rechecks_late_ad_before_accepting_returned_board(monkeypat
     monkeypatch.setattr(douyin, 'tap_bounds', lambda *a, **kw: clicks.append('关闭直播'))
     monkeypatch.setattr(douyin, 'tap_text', lambda button, page: clicks.append(button.text))
     assert douyin._settle_chest(reward) is board
-    assert clicks == ['看广告再赚118金币', '领取成功', '关闭直播', '领取成功']
+    assert clicks == ['看广告再赚118金币', '领取成功旁的×', '关闭直播', '领取成功旁的×']
+
+
+def test_douyin_chest_closes_merged_live_and_reward_crosses_at_different_positions(monkeypatch, recorded_countdowns):
+    live = douyin_chest_frame(('团购带货榜人气榜', .21, .105, .28), ('说点什么', .15, .91, .2))
+    live.width, live.height = 720, 1600
+    # 分区与整屏 OCR 都把头像、人数和关闭键合成一行，文字框比关闭键大。
+    live.lines += [douyin.ScreenText('00．14×', (405/720, 74/1600, 284/720, 52/1600)),
+                   douyin.ScreenText('00．14×', (406/720, 74/1600, 284/720, 49/1600))]
+    ad = douyin_chest_frame(('点击进入直播间', .5, .65, .3))
+    ad.width, ad.height = 720, 1600
+    ad.lines.append(douyin.ScreenText('领取成功×', (554/720, 71/1600, 113/720, 20/1600)))
+    receipt = douyin_chest_frame(('恭喜累计获得奖励', .50, .39, .42), ('评价并收下金币', .50, .56, .25),
+                                 task_page=True, popup=True)
+    board = douyin_chest_frame(('金币收益', .16, .14, .18), ('6375', .18, .176, .15), task_page=True)
+    timer = douyin_chest_frame(('25秒后可领奖励', .83, .05, .23))
+    frames = iter([live, live, ad, receipt, board])
+    taps = []
+    monkeypatch.setattr(douyin, 'capture', frames.__next__)
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    monkeypatch.setattr(douyin, 'tap_bounds', lambda bounds, page, label, **kw: taps.append((label, bounds)))
+    monkeypatch.setattr(douyin, 'input_cmd', lambda *args: pytest.fail('不能盲按返回'))
+    result = douyin._watch_ad_rewards(timer, return_to_chest=True)
+    assert result is board and result.balance() == 6375
+    assert [label for label, _ in taps] == ['广告或直播页右上角关闭', '领取成功旁的×', '评价并收下金币']
+    for (_, (left, top, right, bottom)), (x, y) in zip(taps, [(678, 98), (659, 79)]):
+        assert left < x < right and top < y < bottom
+        assert right - left <= 24 and bottom - top <= 24
+    assert recorded_countdowns == [25]
+
+
+def test_douyin_garbled_audience_needs_visual_cross_at_end_of_line(monkeypatch):
+    live = douyin_chest_frame(('人气榜', .2, .11, .13), ('OO·14×', .76, .062, .394))
+    live.png = b'live'
+
+    def visual(near, page):
+        assert [line.text for line in page.lines] == ['人气榜']
+        return .941, .061
+
+    monkeypatch.setattr(douyin, 'close_icon', visual)
+    assert douyin._ad_overlay_close(live).x == pytest.approx(.941)
+    assert len(live.lines) == 2
+    monkeypatch.setattr(douyin, 'close_icon', lambda *_: None)
+    assert douyin._ad_overlay_close(live) is None
+    monkeypatch.setattr(douyin, 'close_icon', lambda *_: (.941, .077))
+    assert douyin._ad_overlay_close(live) is None
+
+
+def test_douyin_success_cross_requires_finished_badge_and_no_offer():
+    separate = douyin_chest_frame(('领取成功', .82, .05, .12), ('×', .92, .05, .02))
+    button = douyin._ad_success_control(separate)
+    assert button.text == '领取成功旁的×' and button.x == pytest.approx(.92)
+    plain = douyin_chest_frame(('领取成功', .82, .05, .12))
+    assert douyin._ad_success_control(plain).text == '领取成功'
+    running = douyin_chest_frame(('5秒后可领取奖励×', .83, .05, .22))
+    assert douyin._ad_success_control(running) is None
+    assert douyin._ad_success_control(douyin_split_ad_offer()) is None
 
 
 def test_douyin_chest_caps_repeated_overlay_closes_per_ad(monkeypatch, recorded_countdowns):
