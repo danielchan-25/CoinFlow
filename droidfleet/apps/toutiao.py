@@ -10,7 +10,7 @@ from io import BytesIO
 
 from PIL import Image
 
-from droidfleet import earnings, log, ocr, progress, safety, tasklist
+from droidfleet import earnings, log, ocr, progress, safety, screen_power, tasklist
 from droidfleet.device import Adb, AdbError, AdbTransportError
 from droidfleet.human import HumanProfile, confirm_stable, read_after_interruption
 
@@ -1382,6 +1382,7 @@ def main(argv: Sequence[str]) -> int:
                 raise TaskError("请先选择一台在线设备")
             adb.serial = online[0]
         adb.connect()
+        screen_power.prepare_task(lambda cmd: adb.run("shell", cmd, timeout=10), runner.say)
         runner.open()
         page = runner.read()
         badge, seconds = _ad_badge(page)

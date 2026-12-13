@@ -24,7 +24,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple, TypeVar
 
-from droidfleet import earnings, ocr, progress, tasklist
+from droidfleet import earnings, ocr, progress, screen_power, tasklist
 from droidfleet.device import Adb, AdbError, focused_component, is_adb_transport_failure
 from droidfleet.human import HumanProfile, Observation, confirm_stable, observe_tap, read_after_interruption
 from droidfleet.ollama import (
@@ -1137,7 +1137,7 @@ def device_serial() -> Optional[str]:
 
 _ADB_FOCUS = ("shell", "dumpsys", "window", "displays")
 _ADB_SCREENSHOT = ("exec-out", "screencap", "-p")
-_ADB_READS = {_ADB_FOCUS, _ADB_SCREENSHOT}
+_ADB_READS = {_ADB_FOCUS, _ADB_SCREENSHOT, *screen_power.READS}
 
 
 def _adb_command(serial: str | None, arguments: Sequence[str], timeout: float) -> bytes:
@@ -1214,6 +1214,10 @@ def adb(*arguments: str) -> bytes:
     run_log.adb_result(args=list(arguments), ms=int((time.monotonic() - started) * 1000),
                        bytes=len(output))
     return output
+
+
+def _prepare_screen() -> None:
+    screen_power.prepare_task(lambda cmd: adb("shell", cmd), task_log.write)
 
 
 def phone_focus() -> Optional[str]:
@@ -3276,6 +3280,8 @@ def run_daily(tasks: Optional[Sequence["DailyTask"]] = None, *, record_earnings:
 
     for task in (tasks if tasks else DailyTask):
         task_log.begin(None, label=task.value)
+        if initial is None:
+            _prepare_screen()
         key = next(key for key, daily in DAILY_MAP.items() if daily == task)
         attempt = None
         coins_before = None
@@ -3395,6 +3401,7 @@ def run(tasks: Sequence[TaskKind], *, record_earnings: bool = True, initial: Scr
     task_log.begin(tasks[0] if len(tasks) == 1 else None)
     page = initial
     if page is None:
+        _prepare_screen()
         try:
             page = _top_task_list(reach_task_page(ignore_rest_reminder=dedicated_video, prepare_task=True))
         except BaseException:
@@ -3405,6 +3412,8 @@ def run(tasks: Sequence[TaskKind], *, record_earnings: bool = True, initial: Scr
 
     for index, task in enumerate(tasks):
         task_log.begin(task)
+        if index:
+            _prepare_screen()
         before = None
         coins = None
         try:
@@ -4274,6 +4283,8 @@ def run_task(key: str, *, prepared: tuple[Screen, Screen, ScreenText] | None = N
         raise RunError(f"未知任务：{key}")
     label, _kind = DOUYIN_TASKS[key]
     task_log.begin(None, label=label)
+    if prepared is None and pending_offer is None:
+        _prepare_screen()
     attempt = None
     connection_lost = False
     before = None
@@ -4381,6 +4392,7 @@ def run_full_auto() -> bool:
             task_log.begin(None, label="全自动")
             if (delay := next_start - time.monotonic()) > 0:
                 progress.wait(progress.APP_DOUYIN, "全自动", "等待下一项任务", delay)
+            _prepare_screen()
             current = reach_task_page(prepare_task=True, resume_ad_offer=True)
             if current.ad_finished() and _ad_offer_present(current):
                 # 先结清上次中断的广告，再从宝箱开始新一轮，避免通用返回流程直接退出续看。

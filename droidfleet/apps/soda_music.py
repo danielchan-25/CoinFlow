@@ -18,7 +18,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Callable, Optional, Sequence, Tuple
 
-from droidfleet import earnings, exits, progress
+from droidfleet import earnings, exits, progress, screen_power
 from droidfleet import log as run_log, ocr, safety, session, tasklist
 from droidfleet.device import SCREENSHOT_COMMAND, Adb, AdbError, AdbScreenshotError, AdbTransportError
 from droidfleet.human import Observation, confirm_stable, observe_tap, read_after_interruption
@@ -687,6 +687,7 @@ class FullAutoAdb(Adb):
     RETRYABLE_QUERIES = {
         SCREENSHOT_COMMAND: "读取手机截图",
         ("shell", "dumpsys", "window"): "读取前台应用",
+        **dict.fromkeys(screen_power.READS, "读取手机屏幕状态"),
     }
 
     def __init__(self, serial: str | None = None) -> None:
@@ -3516,6 +3517,11 @@ AUTO_TASKS = {
 }
 
 
+def _prepare_screen(session_obj: Session, task: str) -> None:
+    screen_power.prepare_task(lambda cmd: session_obj.adb.run("shell", cmd, timeout=10),
+                              lambda msg: report("device.screen", msg, task=task))
+
+
 def auto_run(session_obj: Session, key: str, *, new_round: bool = False,
              prepared: tuple[Screen, TaskEntry] | None = None, one_tier: bool = False,
              resume_full_flip: bool = False) -> int:
@@ -3532,9 +3538,15 @@ def auto_run(session_obj: Session, key: str, *, new_round: bool = False,
     retry_later = False
     not_ready = False
     try:
-        for item in keys:
+        for index, item in enumerate(keys):
             name = TASKS[item].name
             set_task(name)
+            if index:
+                try:
+                    _prepare_screen(session_obj, item)
+                except (AdbError, OSError, subprocess.TimeoutExpired) as error:
+                    report("device.screen.error", str(error), task=item, level="warn")
+                    return 1
             earning = None
             status, note = "interrupted", ""
             stop_round = False
@@ -3688,6 +3700,7 @@ def _start_full_auto_task(session_obj: Session) -> Screen:
                 if not _task_list_open(session_obj.capture_in_app()):
                     raise UnconfirmedAd("任务间广告处理后未确认福利页，保留当前画面")
             progress.wait(progress.APP_SODA, FULL_AUTO_LABEL, "等待下一项任务", FULL_AUTO_TASK_GAP)
+            _prepare_screen(session_obj, FULL_AUTO_LABEL)
         elif not _task_list_open(current):
             raise
     return _start_fortune_task(session_obj)
@@ -3776,6 +3789,7 @@ def run_full_auto(session_obj: Session) -> int:
                     progress.wait(progress.APP_SODA, FULL_AUTO_LABEL, "等待下一项任务", remaining)
                 if datetime.now().date() != day:
                     break
+                _prepare_screen(session_obj, FULL_AUTO_LABEL)
                 top = _start_full_auto_task(session_obj)
                 if datetime.now().date() != day:
                     break
@@ -3850,6 +3864,7 @@ def run_full_auto(session_obj: Session) -> int:
             idle = max(next_start_at, next_check) - now
             if idle > 0:
                 progress.wait(progress.APP_SODA, FULL_AUTO_LABEL, "等待下一次福利页 OCR 巡检", min(idle, 60))
+                _prepare_screen(session_obj, FULL_AUTO_LABEL)
     except (FullAutoConnectionLost, ForegroundError, AdbError, UnresolvedScreen, subprocess.TimeoutExpired) as error:
         report("full.error", f"全自动停止：{error}", task=FULL_AUTO_LABEL, level="warn")
         return 1
@@ -3962,6 +3977,7 @@ def _dispatch(session_obj: Session, args: argparse.Namespace) -> int:
         try:
             if isinstance(session_obj.adb, FullAutoAdb):
                 session_obj.adb.pin_device()
+            _prepare_screen(session_obj, task)
             package = session_obj.rules.get("app.soda_music.package", "com.luna.music")
             if session_obj.adb.foreground().partition("/")[0] != package:
                 report("app.open", "正在打开汽水音乐")

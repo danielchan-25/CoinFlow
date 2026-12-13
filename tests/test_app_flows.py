@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image, ImageDraw
 
-from droidfleet import device, log, ocr, progress
+from droidfleet import device, log, ocr, progress, screen_power
 from droidfleet.apps import douyin, kuaishou, soda_music as soda, toutiao
 
 
@@ -15,6 +15,12 @@ def png_frame(width=100, height=200):
     buffer = io.BytesIO()
     Image.new('RGB', (width, height), 'white').save(buffer, format='PNG')
     return buffer.getvalue()
+
+
+@pytest.fixture(autouse=True)
+def unlocked_test_phone(monkeypatch):
+    # Screen replays must not query a physical phone. Power checks have separate integration tests.
+    monkeypatch.setattr(screen_power, "prepare_task", lambda shell, report: None)
 
 
 @pytest.fixture(autouse=True)
@@ -1837,6 +1843,8 @@ def douyin_chest_frame(*labels, task_page=False, popup=False):
 
 @pytest.mark.parametrize('badge', ['开至葙得金币', '11分51耖后领', None])
 def test_douyin_full_auto_checks_chest_then_ad_and_shop(monkeypatch, badge):
+    checks = []
+    monkeypatch.setattr(screen_power, 'prepare_task', lambda *_: checks.append(sum(waits)))
     labels = [(badge, .837, .866, .20)] if badge else []
     top = douyin_chest_frame(*labels, task_page=True)
     top.balance = lambda: 1884
@@ -1846,6 +1854,7 @@ def test_douyin_full_auto_checks_chest_then_ad_and_shop(monkeypatch, badge):
     starts, waits, taps, records = [], [], [], []
 
     def reach(**kwargs):
+        assert checks.pop() == sum(waits)
         page = next(entries, None)
         if page is None:
             raise KeyboardInterrupt
@@ -2819,6 +2828,8 @@ def test_soda_full_auto_runs_check_in_once_then_skips_it(monkeypatch):
 
 def test_soda_full_auto_keeps_task_order_gap_and_daily_stop(monkeypatch):
     waits, starts = [], []
+    checks = []
+    monkeypatch.setattr(screen_power, 'prepare_task', lambda *_: checks.append(sum(waits)))
     page = ocr.Screen(b'', 100, 200, [])
     button = ocr.Line('开始', .8, .4, .08, .02)
     monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: sum(waits)))
@@ -2833,6 +2844,7 @@ def test_soda_full_auto_keeps_task_order_gap_and_daily_stop(monkeypatch):
         return soda.TaskAvailability(button=button), (page, button)
 
     def execute(session, key, *, prepared, one_tier=False):
+        assert checks.pop() == sum(waits)
         assert prepared == (page, (page, button))
         assert one_tier is (key in {'listen', 'watch'})
         starts.append((key, sum(waits)))

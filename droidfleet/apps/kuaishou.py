@@ -41,7 +41,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Iterator, List, Optional, Sequence, Tuple
 
-from droidfleet import earnings, log as run_log, ocr as shared_ocr, progress, safety, tasklist
+from droidfleet import earnings, log as run_log, ocr as shared_ocr, progress, safety, screen_power, tasklist
 from droidfleet.device import AdbError, AdbTransportError, focused_component, is_adb_transport_failure
 from droidfleet.human import HumanProfile, Observation, confirm_stable, observe_tap, read_after_interruption
 from droidfleet.ollama import (
@@ -225,13 +225,20 @@ class Adb:
         for attempt in range(3):
             p = self._run(["get-state"], timeout=15)
             if p.returncode == 0 and p.stdout.strip() == "device":
-                self.key("KEYCODE_WAKEUP")
+                self.prepare_screen()
                 return
             if attempt == 0:
                 report_progress("device.reconnect", "重新连接设备")
                 self._run(["connect", self.serial], timeout=20)
             self.pause(1.0)
         raise SystemExit(f"[adb] 设备不可用: {self.serial}")
+
+    def prepare_screen(self) -> None:
+        try:
+            screen_power.prepare_task(lambda cmd: self.sh(cmd, timeout=10),
+                                      lambda msg: report_progress("device.screen", msg, task=self.task_title))
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise DeviceInterrupted("未能确认屏幕状态，请检查 ADB 连接") from error
 
     def sh(self, command: str, timeout: int = 60) -> str:
         p = self._run(["shell", command], timeout=timeout)
@@ -330,7 +337,7 @@ class SearchAdb(Adb):
     RECONNECT_LIMIT = 60
     FOREGROUND = ("shell", "dumpsys window")
     SCREENSHOT = ("exec-out", "screencap", "-p")
-    SAFE_COMMANDS = {FOREGROUND, SCREENSHOT, ("get-state",), ("shell", "input keyevent KEYCODE_WAKEUP")}
+    SAFE_COMMANDS = {FOREGROUND, SCREENSHOT, ("get-state",), ("shell", screen_power.WAKE), *screen_power.READS}
 
     def ensure(self) -> None:
         if not self.serial:
@@ -2682,6 +2689,7 @@ class KuaishouRewards:
                     continue
                 self.adb.task_title = r.title
                 try:
+                    self.adb.prepare_screen()
                     res = self.run_row(r)
                 finally:
                     self.adb.task_title = None

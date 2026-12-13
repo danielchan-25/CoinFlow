@@ -37,7 +37,8 @@ from PIL import Image, ImageTk
 if not getattr(sys, "frozen", False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from droidfleet import alerts, earnings, log_storage, paste, window_layout
+from droidfleet import alerts, earnings, log_storage, paste, screen_power, window_layout
+from droidfleet.device import AdbError
 from droidfleet.rules import RuleError, load_rules
 
 APP_NAME = "CoinFlow"
@@ -1034,6 +1035,7 @@ class App:
         self._busy_until = 0.0
         self._poll_only: set[str] = set()
         self._pasting: set[str] = set()
+        self._changing_power: set[str] = set()
         self.multi_view = False
         self.online_devices: list[str] = []
         self.device_hardware: dict[str, str] = {}
@@ -1177,10 +1179,11 @@ class App:
         )
         self._navigation_label = ttk.Label(toolbar, text="操控设备")
         self._navigation = navigation = ttk.Frame(toolbar)
-        ttk.Button(navigation, text="主页", command=lambda: self.key(3)).pack(side="left", padx=(0, 6))
-        ttk.Button(navigation, text="返回", command=lambda: self.key(4)).pack(side="left")
-        self.paste_button = ttk.Button(navigation, text="粘贴到手机", command=self.paste_phone)
-        self.paste_button.pack(side="left", padx=(6, 0))
+        for text, action in (("主页", lambda: self.key(3)), ("返回", lambda: self.key(4)),
+                             ("唤醒", lambda: self.set_screen_awake(True)), ("息屏", lambda: self.set_screen_awake(False))):
+            ttk.Button(navigation, text=text, width=-5, command=action).pack(side="left", padx=(0, 6))
+        self.paste_button = ttk.Button(navigation, text="粘贴到手机", width=-11, command=self.paste_phone)
+        self.paste_button.pack(side="left")
         TaskTooltip(self.paste_button, "先点手机输入框，再粘贴电脑剪贴板文本到当前任务设备。副屏请在画面内按 Ctrl+V。")
         self.root.bind("<Control-v>", self._paste_shortcut, add="+")
         ttk.Label(navigation, textvariable=self.mirror_kind, foreground="#666", width=1,
@@ -1739,6 +1742,41 @@ class App:
             return
         threading.Thread(target=lambda: adb_run(["shell", "input", "keyevent", str(code)],
                                                 serial, timeout=8), daemon=True).start()
+
+    def set_screen_awake(self, awake: bool):
+        serial = self.device_var.get().strip()
+        if not serial or serial not in self.online_devices:
+            self.set_status("请先选择在线的手机")
+            return
+        if serial in self._changing_power:
+            return
+        self._changing_power.add(serial)
+        action = "唤醒" if awake else "息屏"
+        self.set_status(f"正在发送{action}指令…")
+
+        def shell(command: str) -> str:
+            result = adb_run(["shell", command], serial, timeout=8)
+            if result.returncode:
+                raise AdbError("ADB 操作失败，请检查设备连接")
+            return result.stdout
+
+        def finish(message: str):
+            self._changing_power.discard(serial)
+            if self.device_var.get().strip() == serial:
+                self.set_status(message)
+            self.append_log(f"[操控设备] {message}", device=serial)
+
+        def work():
+            try:
+                screen_power.set_awake(shell, awake)
+                message = f"手机已{action}"
+            except AdbError as error:
+                message = str(error)
+            except (OSError, subprocess.SubprocessError):
+                message = f"未确认{action}结果，请检查 ADB 连接"
+            self._post_ui(finish, message)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _paste_shortcut(self, event):
         # 仅接收投屏区域的按键，保留本机输入框、日志和对话框的原有行为。
