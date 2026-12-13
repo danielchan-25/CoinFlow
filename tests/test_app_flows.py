@@ -1481,6 +1481,67 @@ def douyin_chest_frame(*labels, task_page=False, popup=False):
     return result
 
 
+@pytest.mark.parametrize('badge', ['开至葙得金币', '11分51耖后领', None])
+def test_douyin_full_auto_checks_chest_then_ad_and_shop(monkeypatch, badge):
+    labels = [(badge, .837, .866, .20)] if badge else []
+    top = douyin_chest_frame(*labels, task_page=True)
+    top.balance = lambda: 1884
+    board = douyin_chest_frame(task_page=True)
+    board.balance = lambda: 2047
+    entries = iter((top, top, top))
+    starts, waits, taps, records = [], [], [], []
+
+    def reach(**kwargs):
+        page = next(entries, None)
+        if page is None:
+            raise KeyboardInterrupt
+        return page
+
+    def locate(page, kind, *, quiet):
+        assert page is top and quiet
+        assert kind in (douyin.TaskKind.ad, douyin.TaskKind.shop)
+        return page, douyin.ScreenText(kind.buttons[0], (.8, .5, .12, .02))
+
+    def start(key, before):
+        starts.append((key, sum(waits)))
+        return SimpleNamespace(finish=lambda after, status: records.append((key, before, after, status)))
+
+    monkeypatch.setattr(douyin, 'reach_task_page', reach)
+    monkeypatch.setattr(douyin, '_top_task_list', lambda page: page)
+    monkeypatch.setattr(douyin, '_search_reward_entry', locate)
+    monkeypatch.setattr(douyin, 'start_task_earning', start)
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: sum(waits)))
+    monkeypatch.setattr(progress, 'wait', lambda *args: waits.append(args[-1]))
+    monkeypatch.setattr(douyin, 'tap', lambda line, page, **kw: taps.append(line.text))
+    monkeypatch.setattr(douyin, 'capture', lambda: board)
+    monkeypatch.setattr(douyin, '_settle_chest', lambda page: page)
+    monkeypatch.setattr(douyin, '_run_ad', lambda page, entry_page: board)
+    monkeypatch.setattr(douyin, 'finish_shopping', lambda page, entry_page: board)
+    assert douyin._run_cli(['--task', 'full']) == 130
+    if badge == '开至葙得金币':
+        assert starts == [('chest', 0), ('ad', 31), ('shop', 62)]
+        assert taps == ['开宝箱得金币']
+        assert records[0] == ('chest', 1884, 2047, 'complete')
+    else:
+        assert starts == [('ad', 0), ('shop', 31)]
+        assert not taps and all(record[0] != 'chest' for record in records)
+
+
+def test_douyin_full_auto_rechecks_chest_after_idle_round(monkeypatch):
+    cooling = douyin_chest_frame(('10分58秒后领', .837, .866, .20), task_page=True)
+    ready = douyin_chest_frame(('开宝箱得金币', .837, .866, .20), task_page=True)
+    pages = iter((cooling, cooling, cooling, ready))
+    waits, tasks = [], []
+    monkeypatch.setattr(douyin, 'reach_task_page', lambda **kw: next(pages))
+    monkeypatch.setattr(douyin, '_top_task_list', lambda page: page)
+    monkeypatch.setattr(douyin, '_search_reward_entry', lambda page, *a, **kw: (page, None))
+    monkeypatch.setattr(progress, 'wait', lambda *args: waits.append(args[-1]))
+    monkeypatch.setattr(douyin, 'run_task', lambda key, prepared: tasks.append((key, prepared)) or False)
+    assert not douyin.run_full_auto()
+    assert waits == [31]
+    assert tasks == [('chest', (ready, ready, douyin._chest_badge(ready)))]
+
+
 def test_douyin_chest_keeps_same_target_across_ocr_variants(monkeypatch):
     first = douyin_chest_frame(('开至葙得金币', .837, .866, .20), task_page=True)
     fresh = douyin_chest_frame(('开宝箱得金币', .837, .866, .20), task_page=True)

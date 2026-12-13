@@ -46,7 +46,7 @@ USAGE = """用法
   python3 scripts/douyin_rewards.py --run           依次运行看广告赚金币、连续看视频（限时）
   python3 scripts/douyin_rewards.py --run ad        看广告赚金币
   python3 scripts/douyin_rewards.py --run shop      逛街赚钱，来回滚动并核对一次任务进度
-  python3 scripts/douyin_rewards.py --task full     只循环执行看广告赚金币、逛街赚钱
+  python3 scripts/douyin_rewards.py --task full     循环执行开宝箱得金币、看广告赚金币、逛街赚钱
   python3 scripts/douyin_rewards.py --task chest    开宝箱，金币数字稳定后看广告并处理续看奖励
   python3 scripts/douyin_rewards.py --run video     连续看视频赚金币，完成当前档位后停止
   python3 scripts/douyin_rewards.py --run target-video  连续刷指定视频赚金币，每批 3 条，按页面提示结算
@@ -3458,6 +3458,7 @@ DOUYIN_TASKS: dict[str, tuple[str, str]] = {
 
 TASK_ORDER = ("chest", "video", "reserve", "ad", "wallet", "target-video",
               "week", "hammer", "shortcut", "sign-in")
+FULL_AUTO_ORDER = ("chest", "ad", "shop")
 
 DAILY_MAP = {
     "sign-in": DailyTask.sign_in,
@@ -4206,29 +4207,36 @@ def run_task(key: str, *, prepared: tuple[Screen, Screen, ScreenText] | None = N
 
 
 def run_full_auto() -> bool:
-    """Poll only ad and shopping, skipping entries that are not ready."""
+    """逐项巡检，宝箱从赚钱页右下角浮标判断，其他入口按任务行查找。"""
     task_log.begin(None, label="全自动")
-    task_log.write("按看广告赚金币、逛街赚钱的顺序巡检")
+    labels = "、".join(DOUYIN_TASKS[key][0] for key in FULL_AUTO_ORDER)
+    task_log.write(f"按{labels}的顺序巡检")
     next_start = time.monotonic()
     while True:
         ran = False
-        for kind in (TaskKind.ad, TaskKind.shop):
+        for key in FULL_AUTO_ORDER:
             task_log.begin(None, label="全自动")
             if (delay := next_start - time.monotonic()) > 0:
                 progress.wait(progress.APP_DOUYIN, "全自动", "等待下一项任务", delay)
             top = _top_task_list(reach_task_page(prepare_task=True))
-            page, button = _search_reward_entry(top, kind, quiet=True)
+            if key == "chest":
+                page, button = top, _chest_badge(top)
+                if button is not None and button.text != CHEST_READY:
+                    task_log.write(f"宝箱冷却中，{button.text}，本轮跳过")
+                    continue
+            else:
+                page, button = _search_reward_entry(top, TaskKind(key), quiet=True)
             if button is None:
                 if not _task_list_open(page):
                     raise UnresolvedScreen("巡检时离开赚钱任务页，保留当前画面")
-                task_log.write(f"「{kind.label}」暂未确认可用入口")
+                task_log.write(f"「{DOUYIN_TASKS[key][0]}」暂未确认可用入口")
                 continue
             ran = True
-            if not run_task(kind.value, prepared=(top, page, button)):
+            if not run_task(key, prepared=(top, page, button)):
                 return False
             next_start = time.monotonic() + 31
         if not ran:
-            progress.wait(progress.APP_DOUYIN, "全自动", "等待复查两项任务", 31)
+            progress.wait(progress.APP_DOUYIN, "全自动", "等待复查三项任务", 31)
 
 
 def run_task_all() -> bool:

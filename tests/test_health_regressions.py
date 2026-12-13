@@ -32,6 +32,18 @@ def test_douyin_chest_button_runs_the_chest_task():
 
 
 @windows_only
+def test_douyin_full_auto_button_shows_and_dispatches_chest_first():
+    task, sequence = gui.AUTOMATION_TASKS['douyin']
+    labels = [douyin.DOUYIN_TASKS[key][0] for key in douyin.FULL_AUTO_ORDER]
+    assert ' → '.join(labels) in task.detail
+    assert sequence == '开宝箱 → 看广告 → 逛街'
+    commands = []
+    console = SimpleNamespace(run_cmd=lambda argv, title, **kwargs: commands.append((argv, title)))
+    gui.App._select_task(console, 'douyin', '抖音极速版', task)
+    assert commands == [(('douyin_rewards.py', '--task', 'full'), '抖音极速版·全自动')]
+
+
+@windows_only
 def test_toutiao_console_buttons_dispatch_distinct_tasks():
     commands = []
     console = SimpleNamespace(run_cmd=lambda argv, title, **kwargs: commands.append((argv, title)))

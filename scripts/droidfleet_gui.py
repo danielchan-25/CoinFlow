@@ -665,7 +665,7 @@ SODA_FULL_AUTO = ConsoleTask(
 
 DOUYIN_FULL_AUTO = ConsoleTask(
     "全自动",
-    "按看广告赚金币 → 逛街赚钱的顺序循环，只执行入口已确认的任务。",
+    "按开宝箱得金币 → 看广告赚金币 → 逛街赚钱的顺序循环。宝箱冷却或入口未确认时跳过，每项结算后至少间隔 31 秒。",
     "full",
 )
 
@@ -707,7 +707,7 @@ TASK_TABS = (
 )
 AUTOMATION_TASKS = {
     "soda": (SODA_FULL_AUTO, "签到 → 开宝箱 → 逛街 → 听歌 → 翻卡 → 看视频 → 看广告"),
-    "douyin": (DOUYIN_FULL_AUTO, "看广告 → 逛街"),
+    "douyin": (DOUYIN_FULL_AUTO, "开宝箱 → 看广告 → 逛街"),
 }
 TASK_COMMANDS = {
     "soda": ("soda.py", "auto"),
