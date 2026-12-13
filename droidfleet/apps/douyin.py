@@ -34,7 +34,7 @@ from droidfleet.ollama import (
 
 APP_PACKAGE = "com.ss.android.ugc.aweme.lite"
 DISMISS_LABELS = ["关闭", "取消", "稍后再说", "以后再说", "暂不", "暂不开启", "我知道了"]
-AD_COUNTDOWN_RE = re.compile(r"([0-9]+)秒后可领奖励")
+AD_COUNTDOWN_RE = re.compile(r"([0-9]+)秒后可领(?:取)?奖励")
 
 USAGE = """用法
   python3 scripts/douyin_rewards.py --help          显示帮助
@@ -3669,9 +3669,12 @@ def _settle_chest(screen: Screen) -> Screen:
                         dismissed = True
         else:
             previous_amount, stable_frames = None, 0
-            if boost_clicked and (_ad_offer_present(screen) or _accumulated_reward(screen)):
+            if boost_clicked and (_ad_offer_present(screen) or _accumulated_reward(screen)
+                                  or (not screen.task_page() and screen.ad_badge() is not None)
+                                  or _ad_live_room(screen)):
                 screen = _watch_ad_rewards(screen, return_to_chest=True)
                 deadline = time.monotonic() + 18
+                list_frames = 0
                 continue
             settled = seen_reward and (boost_clicked or not boost_offered or dismissed)
             list_frames = list_frames + 1 if settled and _task_list_open(screen) else 0
@@ -3915,22 +3918,61 @@ def _ad_followup_coins(screen: Screen) -> int | None:
 
 def _ad_live_room(screen: Screen) -> bool:
     return not screen.task_page() and (
-        any(line.y <= .15 and line.x <= .62 and "本场点赞" in line.text for line in screen.lines)
-        or any(line.y >= .87 and line.x <= .32 and "说点什么" in line.text for line in screen.lines)
+        any(.025 <= line.y <= .17 and re.search(r"本场点赞|更多直播|直播人气榜|小时榜|人气榜|直播带货", line.text)
+            for line in screen.lines)
+        or any(line.y >= .86 and line.x <= .40 and re.search(r"说点什么|说两句|发个弹幕", line.text)
+               for line in screen.lines)
     )
 
 
-def _close_ad_live_room(screen: Screen, *, check_icon: bool) -> None:
-    if not _ad_live_room(screen):
-        return
-    if check_icon:
-        position = close_icon((.944, .061), screen)
-        if position is not None:
-            x, y = position[0] * screen.width, position[1] * screen.height
-            radius = min(screen.width, screen.height) * .011
-            tap_bounds((x - radius, y - radius, x + radius, y + radius), screen, "直播间右上角×", quick=True)
-            return
-    input_cmd("keyevent", "KEYCODE_BACK")
+def _ad_header_detail(screen: Screen) -> Screen:
+    """倒计时或领取成功漏读时，先复核右上角，避免把结算控件当成外层关闭键。"""
+    if not screen.png or screen.ad_badge() is not None or screen.task_page() or screen.width >= screen.height:
+        return screen
+    frame = ocr.Screen(screen.png, screen.width, screen.height, [])
+    bounds = (round(.55 * screen.width), round(.022 * screen.height), screen.width, round(.14 * screen.height))
+    lines = ocr.read_crop(frame, bounds)
+    if not lines:
+        return screen
+    focused = copy(screen)
+    focused.lines = [ScreenText(re.sub(r"\s+", "", line.text), (line.min_x, line.min_y, line.w, line.h))
+                     for line in lines] + screen.lines
+    return focused
+
+
+def _ad_overlay_close(screen: Screen, *, live_hint: bool = False) -> ScreenText | None:
+    """只在已辨认的广告详情页或直播间定位右上角关闭控件。"""
+    if (screen.width >= screen.height or screen.task_page() or screen.ad_badge() is not None
+            or _ad_offer_present(screen) or _accumulated_reward(screen) or _chest_reward_panel(screen)):
+        return None
+    header = {line.text.strip() for line in screen.lines if .02 <= line.y <= .18}
+    detail = _ad_live_room(screen) or live_hint or bool(header & {"广告详情", "广告页", "关闭广告", "关闭直播间"})
+    if not detail and not header & {"广告", "广告反馈"}:
+        return None
+    hits = []
+    for line in screen.lines:
+        if not (.028 <= line.y <= .115 and .90 <= line.max_x <= 1):
+            continue
+        text = re.sub(r"\s+", "", line.text)
+        if re.fullmatch(r"关闭(?:广告|直播间)?", text) and line.min_x >= .79:
+            hits.append(line)
+        elif re.fullmatch(r"(?:更多直播|[\d.万千]+(?:人观看|观看|人在线)?)?[×✕✖xX]", text):
+            _, y, w, h = line.bounds
+            width = min(w, h * screen.height / screen.width, .045)
+            hits.append(ScreenText("×", (line.max_x - width, y, width, h)))
+    if hits:
+        # 局部和整屏 OCR 可能给出同一控件的两份结果，位置不一致时不点。
+        first = hits[0]
+        return first if all(abs(line.x - first.x) < .025 and abs(line.y - first.y) < .012
+                            for line in hits) else None
+    if screen.png and detail:
+        for near_y in (.051, .064, .077):
+            point = close_icon((.944, near_y), screen)
+            if point is not None:
+                x, y = point
+                dy = .011 * screen.width / screen.height
+                return ScreenText("×", (x - .011, y - dy, .022, 2 * dy))
+    return None
 
 
 def _ad_success_control(screen: Screen) -> ScreenText | None:
@@ -3978,6 +4020,9 @@ def _watch_ad_rewards(screen: Screen, *, return_to_video_tier: bool = False, ret
     declined = False
     seen_ad = False
     live_attempts = 0
+    live_hint = False
+    previous_close: ScreenText | None = None
+    retry_close_at = 0.0
     slip_seen = False
     with progress.ad_countdown(progress.APP_DOUYIN, task_log.label, step_timeout) as observe:
         while time.monotonic() < deadline:
@@ -3990,6 +4035,8 @@ def _watch_ad_rewards(screen: Screen, *, return_to_video_tier: bool = False, ret
                     return after
                 return reach_task_page(prepare_task=True)
             offer = _ad_offer_present(screen) or chest_followup is not None
+            if not offer and not _chest_reward_panel(screen):
+                screen = _ad_header_detail(screen)
             slip = screen.reward_rejected() and screen.ad_seconds() is None and not offer
             if slip:
                 if return_to_chest or return_to_video_tier:
@@ -4009,6 +4056,7 @@ def _watch_ad_rewards(screen: Screen, *, return_to_video_tier: bool = False, ret
                     and not (awaiting_new or offer) and _task_list_open(screen)):
                 return screen
 
+            candidate = None
             if offer:
                 if not awaiting_new and not declined:
                     if return_to_chest:
@@ -4031,24 +4079,36 @@ def _watch_ad_rewards(screen: Screen, *, return_to_video_tier: bool = False, ret
                         deadline = time.monotonic() + step_timeout
                         last_known = time.monotonic()
                         diagnosed = False
+                        live_attempts = 0
+                        live_hint = False
+                        retry_close_at = 0.0
             elif (seconds := screen.ad_seconds()) is not None:
                 observe(seconds)
                 awaiting_new = False
                 success_tapped = False
-                live_attempts = 0
+                diagnosed = live_hint = False
                 last_known = now
-            elif live:
-                if live_attempts < 2 and not declined:
-                    _close_ad_live_room(screen, check_icon=live_attempts == 0)
-                    live_attempts += 1
-                    task_log.write("已处理直播间退出，核对广告倒计时")
-                    last_known = now
             elif (not (success_tapped or declined) and (return_to_chest or not awaiting_new)
                   and (action := _ad_success_control(screen))):
                 tap_text(action, screen)
                 success_tapped = True
                 awaiting_new = False
+                diagnosed = live_hint = False
                 last_known = now
+            elif (seen_ad and not (declined or slip) and live_attempts < 2 and now >= retry_close_at):
+                candidate = _ad_overlay_close(screen, live_hint=live_hint)
+                if (candidate is not None and previous_close is not None
+                        and abs(previous_close.x - candidate.x) < .02
+                        and abs(previous_close.y - candidate.y) < .01):
+                    tap_bounds(candidate.pixel_bounds(screen.width, screen.height), screen,
+                               "广告或直播页右上角关闭", quick=True)
+                    task_log.write("已点击关闭，重新核对广告倒计时或「领取成功」")
+                    live_attempts += 1
+                    candidate = None
+                    success_tapped = diagnosed = live_hint = False
+                    last_known = time.monotonic()
+                    retry_close_at = last_known + 5
+            previous_close = candidate
 
             if now - last_known >= 14:
                 if diagnosed:
@@ -4059,6 +4119,8 @@ def _watch_ad_rewards(screen: Screen, *, return_to_video_tier: bool = False, ret
                 decision = diagnose_screen(progress.APP_DOUYIN, "识别广告当前阶段，仅供重新核对", screen.png, timeout=20)
                 if decision is not None:
                     task_log.write(f"本地 AI 判断：{decision.reason}")
+                    # 只作场景提示。关闭键仍须在后续两帧独立定位，不采信模型给出的点击坐标。
+                    live_hint = seen_ad and bool(re.search(r"直播带货|直播间|直播购物|广告详情页", decision.reason))
                 last_known = time.monotonic()
             time.sleep(.55)
             screen = capture()
@@ -4257,6 +4319,11 @@ def run_task(key: str, *, prepared: tuple[Screen, Screen, ScreenText] | None = N
                 if page is not None:
                     after = page.balance()
                 if page is not None and key in {"ad", "shop", "video", "chest"} and status == "complete":
+                    if (key == "chest" and after is None and page.return_to_top is not None
+                            and _task_list_open(page)):
+                        task_log.write("宝箱已结算，回到赚钱页顶部补读金币")
+                        page = _top_task_list(page)
+                        after = page.balance()
                     # 余额刷新可能晚于弹窗关闭，保留完成证据并补读余额。
                     for _ in range(3):
                         if not page.task_page() or (after is not None and (before is None or after > before)):

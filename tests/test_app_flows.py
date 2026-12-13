@@ -2019,6 +2019,130 @@ def test_douyin_chest_waits_for_digits_and_keeps_watching_all_offers(monkeypatch
     assert recorded_countdowns == [28, 18, 9]
 
 
+@pytest.mark.parametrize('overlay_first', [True, False])
+def test_douyin_chest_closes_extra_page_then_reads_success_and_balance(monkeypatch, recorded_countdowns,
+                                                                      overlay_first):
+    start = douyin_chest_frame(('28秒后可领奖励', .83, .05, .23))
+    overlay = douyin_chest_frame(('更多直播', .84, .135, .16), ('256人观看×', .86, .056, .20),
+                                  ('立即购买', .8, .87, .16))
+    success = douyin_chest_frame(('领取成功×', .85, .05, .18), ('更多直播', .85, .13, .16))
+    board = douyin_chest_frame(('金币收益', .15, .135, .18), ('5249', .16, .176, .1), task_page=True)
+    frames = iter([*([] if overlay_first else [success]), overlay, overlay, success, success, board])
+    actions = []
+
+    def tap_close(bounds, page, label, **kwargs):
+        left, top, right, bottom = bounds
+        assert page is overlay and .91 <= left / page.width < right / page.width <= .97
+        assert top / page.height < .056 < bottom / page.height
+        actions.append('关闭直播')
+
+    monkeypatch.setattr(douyin, 'capture', frames.__next__)
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    monkeypatch.setattr(douyin, 'tap_bounds', tap_close)
+    monkeypatch.setattr(douyin, 'tap_text', lambda button, page: actions.append(button.text))
+    monkeypatch.setattr(douyin, 'input_cmd', lambda *a: pytest.fail('不应盲按返回'))
+    result = douyin._watch_ad_rewards(start, return_to_chest=True)
+    assert result is board and result.balance() == 5249
+    assert actions == ([] if overlay_first else ['领取成功']) + ['关闭直播', '领取成功']
+    assert recorded_countdowns == [28]
+
+
+def test_douyin_chest_rechecks_live_hint_and_cropped_timer_before_success(monkeypatch, recorded_countdowns):
+    start = douyin_chest_frame(('28秒后可领奖励', .83, .05, .23))
+    unknown = douyin_chest_frame(('商品讲解', .50, .73, .2))
+    live = douyin_chest_frame(('×', .945, .054, .034))
+    timer = douyin_chest_frame(('广告', .11, .05, .10), ('×', .94, .05, .03))
+    success = douyin_chest_frame(('广告', .11, .05, .10), ('×', .94, .05, .03))
+    timer.png, success.png = b'timer', b'success'
+    board = douyin_chest_frame(task_page=True)
+    frames = iter([unknown, live, live, timer, success, board])
+    clicks, clock = [], [0]
+
+    def crop(frame, bounds):
+        assert bounds[0] >= frame.width * .5 and bounds[3] < frame.height * .2
+        label = '5秒后可领取奖励' if frame.png == b'timer' else '领取 成功×'
+        return [ocr.Line(label, .84, .05, .18, .02)]
+
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: clock[0],
+                        sleep=lambda _: clock.__setitem__(0, clock[0] + (15 if not clock[0] else 1))))
+    monkeypatch.setattr(douyin, 'capture', frames.__next__)
+    monkeypatch.setattr(douyin, 'diagnose_screen', lambda *a, **kw: SimpleNamespace(
+        reason='界面为直播带货场景', action='manual', x=0, y=0))
+    monkeypatch.setattr(ocr, 'read_crop', crop)
+    monkeypatch.setattr(douyin, 'tap_bounds', lambda bounds, page, *a, **kw: clicks.append(page))
+    monkeypatch.setattr(douyin, 'tap_text', lambda button, page: clicks.append(button.text))
+    assert douyin._watch_ad_rewards(start, return_to_chest=True) is board
+    assert clicks == [live, '领取成功']
+    assert recorded_countdowns == [28, 5]
+
+
+def test_douyin_ad_overlay_requires_context_and_stable_close(monkeypatch, recorded_countdowns):
+    cross = ('×', .94, .05, .03)
+    marker = ('广告详情', .45, .055, .16)
+    assert douyin._ad_overlay_close(douyin_chest_frame(cross)) is None
+    assert douyin._ad_overlay_close(douyin_chest_frame(marker, cross, task_page=True)) is None
+    assert douyin._ad_overlay_close(douyin_chest_frame(marker, cross, ('领取成功', .82, .05, .16))) is None
+    assert douyin._ad_overlay_close(douyin_chest_frame(marker, cross, ('再看一个视频额外获得', .5, .4, .4))) is None
+    first = douyin_chest_frame(marker, cross)
+    moved = douyin_chest_frame(marker, ('×', .94, .096, .03))
+    assert douyin._ad_overlay_close(first) is not None
+    board = douyin_chest_frame(task_page=True)
+    frames = iter([first, moved, douyin_chest_frame(('领取成功', .83, .05, .16)), board])
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    monkeypatch.setattr(douyin, 'capture', frames.__next__)
+    monkeypatch.setattr(douyin, 'tap_bounds', lambda *a, **kw: pytest.fail('不应点击移动中的关闭键'))
+    monkeypatch.setattr(douyin, 'tap_text', lambda button, page: None)
+    start = douyin_chest_frame(('28秒后可领奖励', .83, .05, .23))
+    assert douyin._watch_ad_rewards(start, return_to_chest=True) is board
+
+
+def test_douyin_chest_rechecks_late_ad_before_accepting_returned_board(monkeypatch, recorded_countdowns):
+    reward = douyin_chest_frame(('获得开宝箱奖励 +12金币', .50, .39, .32),
+                                ('看广告再赚118金币', .5, .63, .32), popup=True)
+    timer = douyin_chest_frame(('28秒后可领奖励', .83, .05, .23))
+    success = douyin_chest_frame(('领取成功×', .85, .05, .18))
+    board = douyin_chest_frame(task_page=True)
+    live = douyin_chest_frame(('直播带货', .25, .06, .18), ('×', .94, .05, .03))
+    frames = iter([reward, reward, timer, success, board, live, live, success, board, board])
+    clock, clicks = [0.0], []
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: clock[0],
+                        sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+    monkeypatch.setattr(douyin, 'capture', frames.__next__)
+    monkeypatch.setattr(douyin, 'tap_bounds', lambda *a, **kw: clicks.append('关闭直播'))
+    monkeypatch.setattr(douyin, 'tap_text', lambda button, page: clicks.append(button.text))
+    assert douyin._settle_chest(reward) is board
+    assert clicks == ['看广告再赚118金币', '领取成功', '关闭直播', '领取成功']
+
+
+def test_douyin_chest_caps_repeated_overlay_closes_per_ad(monkeypatch, recorded_countdowns):
+    timer = douyin_chest_frame(('18秒后可领奖励', .83, .05, .23))
+    overlay = douyin_chest_frame(('更多直播', .8, .11, .17), ('×', .945, .05, .03))
+    clock, clicks = [0], []
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: clock[0],
+                        sleep=lambda _: clock.__setitem__(0, clock[0] + 1)))
+    monkeypatch.setattr(douyin, 'capture', lambda: overlay)
+    monkeypatch.setattr(douyin, 'tap_bounds', lambda *a, **kw: clicks.append(clock[0]))
+    monkeypatch.setattr(douyin, 'diagnose_screen', lambda *a, **kw: None)
+    monkeypatch.setattr(douyin, 'input_cmd', lambda *a: pytest.fail('未确认返回，不应继续按键'))
+    with pytest.raises(douyin.UnresolvedScreen, match='未确认广告'):
+        douyin._watch_ad_rewards(timer, return_to_chest=True)
+    assert len(clicks) == 2 and clicks[1] - clicks[0] >= 5
+
+
+def test_douyin_chest_rewinds_returned_board_to_verify_balance(monkeypatch):
+    start = douyin_chest_frame(('金币收益', .15, .135, .18), ('5126', .16, .176, .1), task_page=True)
+    scrolled = douyin_chest_frame(('返回顶部', .9, .06, .12), task_page=True)
+    end = douyin_chest_frame(('金币收益', .15, .135, .18), ('5249', .16, .176, .1), task_page=True)
+    records, rewinds = [], []
+    monkeypatch.setattr(douyin, 'run_chest', lambda _: scrolled)
+    monkeypatch.setattr(douyin, '_top_task_list', lambda page: rewinds.append(page) or end)
+    monkeypatch.setattr(douyin, 'start_task_earning', lambda key, before: SimpleNamespace(
+        finish=lambda after, status: records.append((key, before, after, status))))
+    assert douyin.run_task('chest', prepared=(start, start, douyin.ScreenText('开宝箱得金币', (.8, .8, .1, .02))))
+    assert rewinds == [scrolled]
+    assert records == [('chest', 5126, 5249, 'complete')]
+
+
 def test_douyin_chest_does_not_click_when_reward_never_stabilizes(monkeypatch):
     reward = ('获得开宝箱奖励 +12金币', .50, .39, .32)
     frames = [douyin_chest_frame(reward, (f'看广告再赚{amount}金币', .50, .62, .32), popup=True)
