@@ -560,14 +560,52 @@ class Screen:
         for line in self.lines:
             if not (0.88 <= line.y <= 0.95 and 0.02 <= line.x <= 0.98):
                 continue
+            if line.min_x < .15 and line.x < .30 and re.fullmatch(r"首页\s*朋友", line.text.strip()):
+                return True
             label = line.text[:2] if line.text.startswith("消息") else line.text
             if label in tab_labels:
                 return True
-        return False
+        # 背景变化时两侧标签都可能漏读，独立核验底部红色图标内的「赚钱」。
+        return _earning_tab_icon(self) is not None
+
+    def _packet_progress(self) -> int | None:
+        """新版右侧圆框内，金色计数紧贴红色红包上缘。"""
+        if not self.png or self.width >= self.height:
+            return None
+        from io import BytesIO
+
+        try:
+            from PIL import Image, ImageOps
+
+            left, right = round(.85 * self.width), round(.94 * self.width)
+            with Image.open(BytesIO(self.png)) as image:
+                packet = image.crop((left, round(.267 * self.height), right, round(.305 * self.height))).convert("RGB")
+                red = sum(r >= 200 and g < 100 and b < 125 for r, g, b in packet.get_flattened_data())
+                if red < .30 * packet.width * packet.height:
+                    return None
+                band = image.crop((left, round(.251 * self.height), right, round(.271 * self.height))).convert("RGB")
+            mask = Image.new("L", band.size)
+            mask.putdata([0 if r > 205 and g > 185 and 10 < r - g < 45 and r - b > 45 else 255
+                          for r, g, b in band.get_flattened_data()])
+            if not mask.histogram()[0]:
+                return None
+            scale = 64 / mask.height
+            large = mask.resize((round(mask.width * scale), 64), Image.Resampling.LANCZOS)
+            with tempfile.TemporaryDirectory(prefix="droidfleet-ocr-") as folder:
+                path = Path(folder) / "counter.png"
+                ImageOps.expand(large, border=22, fill=255).save(path)
+                lines = _payload_lines(_ocr_helper(["ocr", str(path)]))
+            if len(lines) == 1 and re.fullmatch(r"[0-9]{1,4}", lines[0].text):
+                return int(lines[0].text)
+        except (ImportError, RunError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            pass
+        return None
 
     def feed_progress(self) -> Optional[int]:
         if self.task_page() or not (self.earning_tab() is not None or self.on_video_feed()):
             return None
+        if (count := self._packet_progress()) is not None:
+            return count
         line = next(
             (item for item in self.lines
              if matches(item.text, "^[0-9]{1,4}$")
@@ -1937,8 +1975,15 @@ def _settle_shopping_visit(
 
 def _earning_tab_icon(screen: Screen) -> ScreenText | None:
     """Read the white label inside the red navigation icon when regular OCR misses it."""
-    if not screen.on_video_feed() or screen.popup_suspected() or screen.width >= screen.height:
+    if (not screen.png or screen.width >= screen.height or screen.task_page()
+            or screen.ad_badge() is not None or screen.popup_suspected()):
         return None
+    if not hasattr(screen, "_earning_icon"):
+        screen._earning_icon = _read_earning_icon(screen)
+    return screen._earning_icon
+
+
+def _read_earning_icon(screen: Screen) -> ScreenText | None:
     from io import BytesIO
 
     try:
@@ -1947,7 +1992,7 @@ def _earning_tab_icon(screen: Screen) -> ScreenText | None:
         left, top = round(.43 * screen.width), round(.86 * screen.height)
         with Image.open(BytesIO(screen.png)) as image:
             region = image.crop((left, top, round(.57 * screen.width), round(.948 * screen.height))).convert("RGB")
-        reds = [(i % region.width, i // region.width) for i, (r, g, b) in enumerate(region.getdata())
+        reds = [(i % region.width, i // region.width) for i, (r, g, b) in enumerate(region.get_flattened_data())
                 if r >= 175 and r - g >= 90 and r - b >= 65]
         if not reds:
             return None
@@ -1979,8 +2024,10 @@ def tap_earning_tab(screen: Screen) -> bool:
     x, y = (0.38, 0.62), (0.86, 0.95)
 
     def locate(page: Screen) -> Optional[ScreenText]:
+        if page.task_page() or page.popup_suspected() or not page.on_video_feed():
+            return None
         label = page.daily_text(r"^赚钱$", x=x, y=y)
-        if label is not None or not page.on_video_feed() or page.popup_suspected():
+        if label is not None:
             return label
         frame = ocr.Screen(page.png, page.width, page.height, [])
         bounds = (round(x[0] * page.width), round(y[0] * page.height),
@@ -2012,11 +2059,13 @@ def reach_task_page(
     prepare_task: bool = False,
     settle_video_receipt: bool = False,
     resume_ad_offer: bool = False,
+    returning_from_feed: bool = False,
 ) -> Screen:
     relaunched = False
     latest: Optional[Screen] = None
     attempted_recovery = False
     backs = 0
+    feed_rechecks = 0
     for _ in range(8):
         try:
             screen = capture()
@@ -2182,17 +2231,29 @@ def reach_task_page(
                     6,
                     until=lambda item: item.task_page() and item.balance() is not None,
                 )
+        if screen.daily_text(r"再按(?:一次|1次).*退出"):
+            returning_from_feed = True
+            pause(1)
+            continue
         if (not screen.popup_suspected() and screen.target_video_badge() is not None
                 and screen.target_video_back() is not None):
             tap(screen.target_video_back(), screen)  # type: ignore[arg-type]
-        elif not screen.popup_suspected() and screen.on_video_feed() and tap_earning_tab(screen):
+        elif not screen.popup_suspected() and screen.on_video_feed():
+            # 首页按返回可能触发退出。入口暂时漏读时留在视频页重读。
+            returning_from_feed = True
+            if not tap_earning_tab(screen):
+                task_log.write("暂未确认底部「赚钱」，留在视频页重新识别")
             pause(1)
             continue
         elif (screen.ad_badge() is not None or screen.shopping_page() or screen.shopping_ended()
               or screen.target_video_badge() is not None):
             input_cmd("keyevent", "KEYCODE_BACK")
         else:
-            if backs < 2:
+            if returning_from_feed and feed_rechecks < 3:
+                feed_rechecks += 1
+                pause(1)
+                continue
+            if not returning_from_feed and backs < 2:
                 backs += 1
                 input_cmd("keyevent", "KEYCODE_BACK")
                 pause(1.0)
@@ -2552,7 +2613,7 @@ def finish_video(initial: Screen, until_complete: bool) -> Tuple[Screen, bool]:
 
         if feed.video_reward() or _accumulated_reward(feed):
             return _claim_video_tier(feed), True
-        page = feed if _task_list_open(feed) else reach_task_page(prepare_task=True)
+        page = feed if _task_list_open(feed) else reach_task_page(prepare_task=True, returning_from_feed=True)
         page, button = find(page)
         updated = page.video_progress()
         if updated is not None and updated[1] >= goal:

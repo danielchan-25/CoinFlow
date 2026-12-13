@@ -2694,6 +2694,83 @@ def test_douyin_falls_back_to_task_card_ocr_when_no_fraction_is_in_the_full_imag
     assert len(crops) == 1
 
 
+def test_douyin_feed_recognizes_merged_bottom_tabs_only_in_navigation():
+    assert douyin_chest_frame(('首页朋友', .201, .916, .28)).on_video_feed()
+    assert not douyin_chest_frame(('首页朋友', .201, .72, .28)).on_video_feed()
+    assert not douyin_chest_frame(('首页朋友', .75, .916, .28)).on_video_feed()
+
+
+def test_douyin_feed_verifies_earning_icon_twice_without_other_tabs(monkeypatch):
+    first, fresh = douyin_chest_frame(), douyin_chest_frame()
+    first.png = fresh.png = b'feed'
+    reads, taps = [], []
+
+    def icon(page):
+        reads.append(page)
+        return douyin.ScreenText('赚钱', (.442, .88, .114, .053))
+
+    monkeypatch.setattr(douyin, '_read_earning_icon', icon)
+    monkeypatch.setattr(ocr, 'read_crop', lambda *_: [])
+    monkeypatch.setattr(douyin, 'capture', lambda: fresh)
+    monkeypatch.setattr(douyin, 'tap_text', lambda target, page: taps.append((target.text, page)))
+    assert first.on_video_feed()
+    assert douyin.tap_earning_tab(first)
+    assert reads == [first, fresh] and taps == [('赚钱', fresh)]
+    covered = douyin_chest_frame(popup=True)
+    covered.png = b'covered'
+    assert not covered.on_video_feed()
+
+
+def test_douyin_feed_reads_gold_digits_above_red_packet(monkeypatch):
+    page = douyin_chest_frame(('首页朋友', .201, .916, .28), ('527', .92, .517, .05))
+    page.width, page.height = 720, 1600
+    image = Image.new('RGB', (720, 1600), 'navy')
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((615, 428, 673, 485), fill='#ff3050')
+    draw.text((630, 407), '46', fill='#ffe3ae', font_size=21)
+    data = io.BytesIO()
+    image.save(data, format='PNG')
+    page.png = data.getvalue()
+
+    def recognize(args):
+        assert args[0] == 'ocr'
+        with Image.open(args[1]) as mask:
+            assert mask.height == 108 and mask.getextrema() == (0, 255)
+        return {'lines': [dict(text='46', x=.3, y=.2, w=.4, h=.5)]}
+
+    monkeypatch.setattr(douyin, '_ocr_helper', recognize)
+    assert page.feed_progress() == 46
+    page.png = png_frame(720, 1600)
+    page.lines.append(douyin.ScreenText('30', (.88, .17, .03, .02)))
+    assert page.feed_progress() == 30
+
+
+def test_douyin_feed_return_waits_for_earning_tab_without_pressing_back(monkeypatch):
+    feed = douyin_chest_frame(('首页朋友', .201, .916, .28))
+    hint = douyin_chest_frame(('再按一次退出', .5, .80, .22))
+    board = douyin_chest_frame(task_page=True)
+    board.balance = lambda: 4847
+    pages = iter([douyin_chest_frame(), feed, hint, douyin_chest_frame(), feed, board])
+    attempts = []
+    monkeypatch.setattr(douyin, 'capture', pages.__next__)
+    monkeypatch.setattr(douyin, 'tap_earning_tab', lambda page: attempts.append(page) or len(attempts) == 2)
+    monkeypatch.setattr(douyin, 'input_cmd', lambda *_: pytest.fail('视频页不应按返回键'))
+    monkeypatch.setattr(douyin, 'pause', lambda *_: None)
+    assert douyin.reach_task_page(prepare_task=True, returning_from_feed=True) is board
+    assert attempts == [feed, feed]
+
+
+def test_douyin_unverified_feed_return_stops_without_back_or_guessing(monkeypatch):
+    pages = []
+    monkeypatch.setattr(douyin, 'capture', lambda: pages.append(1) or douyin_chest_frame())
+    monkeypatch.setattr(douyin, 'input_cmd', lambda *_: pytest.fail('页面不明时不应连按返回'))
+    monkeypatch.setattr(douyin, 'pause', lambda *_: None)
+    monkeypatch.setattr(douyin, 'recover_page', lambda *args, **kw: None)
+    with pytest.raises(douyin.UnresolvedScreen, match='返回赚钱任务页'):
+        douyin.reach_task_page(prepare_task=True, returning_from_feed=True)
+    assert len(pages) == 4
+
+
 @pytest.mark.parametrize('retry_progress', [False, True])
 def test_douyin_finishes_the_initial_video_tier_without_excess_swipes(monkeypatch, retry_progress):
     board = SimpleNamespace(video_progress=lambda: (187, 188))
