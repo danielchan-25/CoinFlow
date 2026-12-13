@@ -1186,14 +1186,14 @@ def test_douyin_ad_state_machine_obeys_threshold_and_confirms_return(monkeypatch
     assert recorded_countdowns == [12]
 
 
-def douyin_split_ad_offer():
+def douyin_split_ad_offer(*, two_digits=False):
     page = douyin_chest_frame(('领取成功×', .85, .05, .16), ('再看一个视频额外获得', .50, .40, .425),
                               ('0', .55, .463, .022), ('金币', .624, .47, .055),
                               ('领取奖励', .50, .541, .16), ('坚持退出', .50, .601, .13), popup=True)
     page.width, page.height = 720, 1600
     image = Image.new('RGB', (720, 1600), 'white')
     draw = ImageDraw.Draw(image)
-    for left in (284, 332, 377):
+    for left in ((303, 353) if two_digits else (284, 332, 377)):
         draw.rectangle((left, 697, left + 26, 758), fill='#ff3050')
     for left in (251, 430, 452):
         draw.rectangle((left, 738, left + 16, 760), fill='#ff3050')
@@ -1221,6 +1221,32 @@ def test_douyin_ad_offer_checks_digit_count_and_two_scales(monkeypatch, readings
     monkeypatch.setattr(douyin, '_ocr_helper', recognize)
     assert douyin._ad_followup_coins(page) == expected
     assert heights == [68, 80][:len(readings)]
+
+
+@pytest.mark.parametrize('samples, expected', [
+    ([('ocr', ''), ('num', '78'), ('ocr', '78')], 78),
+    ([('ocr', ''), ('num', '78'), ('ocr', ''), ('num', '78')], 78),
+    ([('ocr', '78'), ('ocr', ''), ('num', '18')], None),
+    ([('ocr', ''), ('num', '178')], None),
+    ([('ocr', ''), ('num', '')], None),
+])
+def test_douyin_short_offer_rechecks_blank_scales_only(monkeypatch, samples, expected):
+    page = douyin_split_ad_offer(two_digits=True)
+    calls = []
+
+    def recognize(args):
+        mode, text = samples[len(calls)]
+        assert args[0] == mode
+        if mode == 'num':
+            with Image.open(args[1]) as strip:
+                assert args[2:] == ['0', '0', str(strip.width), str(strip.height)]
+        calls.append(mode)
+        return {'lines': [dict(text=text, x=.1, y=.1, w=.8, h=.8)] if text else []}
+
+    monkeypatch.setattr(ocr, 'read_crop', lambda *_: [])
+    monkeypatch.setattr(douyin, '_ocr_helper', recognize)
+    assert douyin._ad_followup_coins(page) == expected
+    assert len(calls) == len(samples)
 
 
 def test_douyin_ad_offer_rejects_unrelated_red_digits_and_conflicting_prices(monkeypatch):
@@ -1525,6 +1551,36 @@ def test_douyin_full_auto_checks_chest_then_ad_and_shop(monkeypatch, badge):
     else:
         assert starts == [('ad', 0), ('shop', 31)]
         assert not taps and all(record[0] != 'chest' for record in records)
+
+
+def test_douyin_full_auto_settles_pending_offer_before_chest(monkeypatch, recorded_countdowns):
+    offer = douyin_split_ad_offer(two_digits=True)
+    receipt = douyin_chest_frame(('恭喜累计获得奖励', .50, .4, .35),
+                                 ('评价并收下金币', .50, .56, .22), popup=True)
+    board = douyin_chest_frame(('开宝箱得金币', .837, .866, .20), task_page=True)
+    board.balance = lambda: 5126
+    frames = iter((offer, receipt, board, board))
+    taps, waits, records = [], [], []
+
+    def chest(page):
+        assert page is board and waits == [31]
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(douyin, 'capture', frames.__next__)
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: sum(waits), sleep=lambda _: None))
+    monkeypatch.setattr(progress, 'wait', lambda *args: waits.append(args[-1]))
+    monkeypatch.setattr(douyin, '_top_task_list', lambda page: page)
+    monkeypatch.setattr(douyin, '_chest_badge', chest)
+    monkeypatch.setattr(douyin, '_ad_red_digits', lambda page: 78 if page is offer else None)
+    monkeypatch.setattr(ocr, 'read_crop', lambda *_: [])
+    monkeypatch.setattr(douyin, 'tap_text', lambda line, page: taps.append(line.text))
+    monkeypatch.setattr(douyin, 'start_task_earning', lambda key, before: SimpleNamespace(
+        finish=lambda after, status: records.append((key, before, after, status))))
+    with pytest.raises(KeyboardInterrupt):
+        douyin.run_full_auto()
+    assert taps == ['坚持退出', '评价并收下金币']
+    assert records == [('ad', None, 5126, 'complete')]
+    assert waits == [31]
 
 
 def test_douyin_full_auto_rechecks_chest_after_idle_round(monkeypatch):

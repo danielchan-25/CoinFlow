@@ -3870,8 +3870,14 @@ def _ad_red_digits(screen: Screen) -> int | None:
             for height in (28, 40):
                 size = (round(strip.width * height / strip.height), height)
                 scaled = strip.resize(size, Image.Resampling.LANCZOS)
-                ImageOps.expand(scaled, border=20, fill=255).save(path)
+                padded = ImageOps.expand(scaled, border=20, fill=255)
+                padded.save(path)
                 lines = _payload_lines(_ocr_helper(["ocr", str(path)]))
+                # 中文 OCR 有时整行漏掉较短的报价。只在空读时用数字模式复核同一块图。
+                if not lines:
+                    lines = _payload_lines(_ocr_helper(
+                        ["num", str(path), "0", "0", str(padded.width), str(padded.height)]
+                    ))
                 if len(lines) != 1 or not re.fullmatch(rf"[0-9]{{{len(digits)}}}", lines[0].text):
                     return None
                 readings.append(int(lines[0].text))
@@ -4177,7 +4183,8 @@ def _run_target_video_keepalive(initial: Screen | None = None) -> Screen:
     return page
 
 
-def run_task(key: str, *, prepared: tuple[Screen, Screen, ScreenText] | None = None) -> bool:
+def run_task(key: str, *, prepared: tuple[Screen, Screen, ScreenText] | None = None,
+             pending_offer: Screen | None = None) -> bool:
     if key not in DOUYIN_TASKS:
         raise RunError(f"未知任务：{key}")
     label, _kind = DOUYIN_TASKS[key]
@@ -4190,7 +4197,12 @@ def run_task(key: str, *, prepared: tuple[Screen, Screen, ScreenText] | None = N
     status = "interrupted"
     slipped = False
     try:
-        if prepared is not None:
+        if pending_offer is not None:
+            if (key != "ad" or prepared is not None or not pending_offer.ad_finished()
+                    or not _ad_offer_present(pending_offer)):
+                raise UnresolvedScreen("未确认上次广告的续看弹窗")
+            screen = pending_offer
+        elif prepared is not None:
             screen = prepared[0]
         else:
             screen = reach_task_page(ignore_rest_reminder=key == "video", prepare_task=True,
@@ -4279,7 +4291,15 @@ def run_full_auto() -> bool:
             task_log.begin(None, label="全自动")
             if (delay := next_start - time.monotonic()) > 0:
                 progress.wait(progress.APP_DOUYIN, "全自动", "等待下一项任务", delay)
-            top = _top_task_list(reach_task_page(prepare_task=True))
+            current = reach_task_page(prepare_task=True, resume_ad_offer=True)
+            if current.ad_finished() and _ad_offer_present(current):
+                # 先结清上次中断的广告，再从宝箱开始新一轮，避免通用返回流程直接退出续看。
+                if not run_task("ad", pending_offer=current):
+                    return False
+                next_start = time.monotonic() + 31
+                ran = True
+                break
+            top = _top_task_list(current)
             if key == "chest":
                 page, button = top, _chest_badge(top)
                 if button is not None and button.text != CHEST_READY:
