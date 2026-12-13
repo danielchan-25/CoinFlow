@@ -16,7 +16,8 @@ from droidfleet.human import HumanProfile, confirm_stable, read_after_interrupti
 
 APP = "toutiao"
 PACKAGE = "com.ss.android.article.news"
-TASKS = {"chest": "开宝箱得金币", "ad": "看广告赚钱", "reserve": "限时预约领金币", "search": "搜索得金币"}
+TASKS = {"chest": "开宝箱得金币", "ad": "看广告赚钱", "read": "看头条赚金币",
+         "reserve": "限时预约领金币", "search": "搜索得金币"}
 COUNTDOWN = re.compile(r"([0-9]{1,3})秒后可?(?:领取|获得|领奖)(?:奖励|金币)?")
 AD_REGION = (.58, .015, 1., .18)
 AD_CLOSE_GLYPH = r"[×xX✕╳]"
@@ -24,7 +25,10 @@ CHEST_READY = r"开(?:宝)?箱(?:[得领赚]金[币市幣])?"
 CHEST_COOLDOWN = r"(?:(?:\d{1,3}分)?\d{1,2}秒|\d{1,3}[:：]\d{2})(?:后(?:可开|继续))?"
 CHEST_REGION = (.71, .77, .99, .93)
 AD_TITLE = r"看广告(?:赚钱|赚金币)(?:[+＋¥￥0-9,，]*金币)?"
+READ_TITLE = r"看头条赚金[币市]"
+READ_BUTTON = r"去阅读|去翻倍"
 READ_DONE = r"已完成|明日再来|已领取"
+READ_PROGRESS = r"已攒|再看|已看|已完成|可领|分钟|秒"
 RESERVE_READY = re.compile(r"今日预约[,，]明日额外获得(\d+)金[币市]")
 RESERVE_DONE = re.compile(r"已预约[,，](\d{1,2}[:：]\d{2}[:：]\d{2})后可一键领取")
 SEARCH_TITLE = r"搜索(?:得|赚)金[币市].*"
@@ -149,6 +153,27 @@ def _surprise_video(screen: Screen) -> Line | None:
     return _button(screen, r"看视频再领(?:取)?[+\d,]*(?:金[币市])?", (.22, .78), (title.y + .02, .80))
 
 
+def _read_boost_popup(screen: Screen) -> Line | None:
+    title = _button(screen, r"看文章或视频金[币市]翻倍", (.30, .70), (.18, .36))
+    if title is not None and (_button(screen, r"翻倍奖励仅限本周有效", (.28, .72), (title.y, .46))
+                              or (_button(screen, r"翻倍前每小时", (.20, .46), (.37, .58))
+                                  and _button(screen, r"翻倍后每小时", (.54, .80), (.37, .58)))):
+        return title
+    return None
+
+
+def _read_boost_button(screen: Screen) -> Line | None:
+    if _read_boost_popup(screen) is None:
+        return None
+    x, y = (.27, .73), (.45, .66)
+    if (button := _button(screen, r"去阅读", x, y)) is not None:
+        return button
+    bounds = (round(x[0] * screen.width), round(y[0] * screen.height),
+              round(x[1] * screen.width), round(y[1] * screen.height))
+    region = Screen(screen.png, screen.width, screen.height, ocr.read_crop(screen, bounds))
+    return _button(region, r"去阅读", x, y)
+
+
 def _decline_download(screen: Screen) -> Line | None:
     decline = _button(screen, r"放弃下载", (.32, .68), (.50, .76))
     if decline is not None and _button(screen, r"立即下载", (.32, .68), (decline.y - .10, decline.y - .02)):
@@ -159,7 +184,7 @@ def _decline_download(screen: Screen) -> Line | None:
 def _dismissible_popup(screen: Screen) -> Line | None:
     if (shortcut := _shortcut_popup(screen)) is not None:
         return shortcut
-    return _surprise_popup(screen) or _decline_download(screen)
+    return _surprise_popup(screen) or _read_boost_popup(screen) or _decline_download(screen)
 
 
 def _bright_cross(screen: Screen, top: float, bottom: float) -> Line | None:
@@ -197,6 +222,8 @@ def _popup_close(screen: Screen) -> Line | None:
         return None
     top, bottom = max(.12, title.y - .22), min(.88, title.y + .39)
     glyph = r"[×xX✕╳]|关闭(?:弹窗)?"
+    if _read_boost_popup(screen) is not None:
+        return _button(screen, glyph, (.42, .58), (.65, .78)) or _bright_cross(screen, .65, .78)
     if (close := _button(screen, glyph, (.12, .94), (top, bottom))) is not None:
         return close
     action = _button(screen, r"看视频再领.*|(?:去|立即)?添加(?:到桌面)?", (.24, .77), (title.y + .06, .75))
@@ -321,6 +348,63 @@ def _receive_ad(screen: Screen) -> Line | None:
     return _button(screen, r"评价并(?:收下(?:金币|奖励)?|关闭)|开心收下|收下金币", (.25, .75), (.42, .78))
 
 
+def _read_row(screen: Screen) -> Line | None:
+    if _task_page(screen) and _read_boost_popup(screen) is None:
+        return _button(screen, READ_TITLE, (.05, .62), (.12, .88))
+    return None
+
+
+def _read_entry(screen: Screen) -> Line | None:
+    row = _read_row(screen)
+    if row is None:
+        return None
+    return _button(screen, READ_BUTTON, (.70, .97), (max(.14, row.y - .04), min(.79, row.y + .05)))
+
+
+def _read_done(screen: Screen) -> bool:
+    row = _read_row(screen)
+    return row is not None and _button(screen, READ_DONE, (.70, .97), (row.y - .04, row.y + .05)) is not None
+
+
+def _read_remaining(progress: str) -> tuple[int, str] | None:
+    match = re.search(r"再看(\d+)(分钟|秒)", progress)
+    if match is None:
+        return None
+    amount = int(match[1])
+    return (amount, match[2]) if amount > 0 else None
+
+
+def _read_duration(progress: str) -> float | None:
+    """「再看XX分钟/秒」就是这一次要持续浏览的时间。"""
+    remaining = _read_remaining(progress)
+    if remaining is None:
+        return None
+    amount, unit = remaining
+    return amount * 60.0 if unit == "分钟" else float(amount)
+
+
+def _read_progress(screen: Screen) -> str | None:
+    row = _read_row(screen)
+    if row is None:
+        return None
+    lines = [line for line in screen.lines if .04 <= line.x <= .72 and row.y + .012 <= line.y <= row.y + .05
+             and re.search(READ_PROGRESS, _text(line))]
+    if len(lines) != 1:
+        return None
+    return _text(lines[0])
+
+
+def _read_task_page(screen: Screen) -> Screen:
+    if (not _task_page(screen) or _read_boost_popup(screen) is not None or _read_done(screen)
+            or (_read_entry(screen) is not None and _read_progress(screen) is not None)):
+        return screen
+    return tasklist.focused_ocr(screen) or screen
+
+
+def _visible_read_entry(screen: Screen) -> Line | None:
+    return _read_entry(_read_task_page(screen))
+
+
 def _search_row(screen: Screen) -> Line | None:
     if _task_page(screen):
         return _button(screen, SEARCH_TITLE, (.05, .70), (.12, .88))
@@ -432,6 +516,28 @@ def _feed_page(screen: Screen) -> bool:
     return home is not None and earn is not None
 
 
+def _progress_widget(screen: Screen) -> bool:
+    return any(line.x <= .16 and .04 <= line.y <= .095 and len(_text(line)) <= 3 for line in screen.lines)
+
+
+def _article_targets(screen: Screen, rules) -> list[Line]:
+    nav = {"推荐", "科技", "短剧", "首页", "视频", "赚钱", "商城", "我的", "全文", "关注", "去阅读"}
+    promos = [line.y for line in screen.lines
+              if re.search(r"广告|推广|立即下载|立即办理|立即购买|查看详情|打开应用", _text(line))]
+    found = []
+    for line in screen.lines:
+        text = _text(line)
+        hanzi = [char for char in text if "\u4e00" <= char <= "\u9fff"]
+        if not (.20 <= line.y <= .70 and .08 <= line.x <= .92 and line.h >= .0145 and len(hanzi) >= 6):
+            continue
+        # 广告标记和详情按钮通常在卡片底部，和顶部标题可能相差一个视频的高度。
+        if (text in nav or safety.check(text, rules) or any(-.30 <= line.y - y <= .03 for y in promos)
+                or any(word in text for word in ("惊喜奖励", "添加到桌面"))):
+            continue
+        found.append(line)
+    return found
+
+
 def _ad_close(screen: Screen) -> Line | None:
     badge, seconds = _ad_badge(screen)
     if badge is None or seconds is not None:
@@ -498,6 +604,10 @@ class Toutiao:
         screen = self._capture()
         if _decline_download(screen) is not None:
             screen = self._leave_download()
+        if self.task == TASKS["read"] and _surprise_popup(screen) is not None:
+            if _surprise_video(screen) is None:
+                raise TaskError("惊喜奖励未确认「看视频再领」，保留当前弹窗")
+            return self._look(screen)
         if (popup := _dismissible_popup(screen)) is not None:
             if _popup_close(screen) is None:
                 raise TaskError(f"「{popup.text}」挡在当前页面，未确认关闭图标")
@@ -738,6 +848,8 @@ class Toutiao:
             reward = self.wait_for(lambda screen: _chest_video(screen) is not None,
                                    "未确认宝箱奖励的看视频按钮")
             self._tap(reward, _chest_video)
+        elif key == "read":
+            return self._run_read(page)
         elif key == "reserve":
             return self._run_reserve(page)
         elif key == "search":
@@ -749,6 +861,58 @@ class Toutiao:
             self._tap(ad, _visible_ad_entry)
         return self.watch_ad(), "complete"
 
+    def _scroll_feed(self, screen: Screen, *, down: bool) -> None:
+        if self.adb.foreground().partition("/")[0] != PACKAGE:
+            raise TaskError("目标应用已离开前台，保留当前画面")
+        if not _feed_page(screen):
+            raise TaskError("未确认阅读页，停止滑动")
+        swipe = self.profile.swipe(screen.width, screen.height, down=down, area=(.28, .24, .72, .78),
+                                   distance=(.22, .34))
+        self.adb.swipe(*swipe)
+        self.say("来回滚动页面" if not down else "向下浏览内容")
+        time.sleep(self.profile.swipe_pause())
+
+    def _open_article(self, screen: Screen) -> None:
+        titles = _article_targets(screen, self.profile.rules)
+        if not titles:
+            self._scroll_feed(screen, down=True)
+            return
+        chosen = titles[self.profile.rng.randrange(len(titles))]
+
+        def locate(page: Screen, line: Line = chosen) -> Line | None:
+            if not _feed_page(page):
+                return None
+            hits = [item for item in _article_targets(page, self.profile.rules) if item.text == line.text]
+            return hits[0] if len(hits) == 1 else None
+
+        self._tap(screen, locate)
+        try:
+            opened = self._capture()
+        except ForegroundChanged:
+            self.say("打开内容后离开今日头条，回到应用继续阅读")
+            time.sleep(self.profile.poll_delay())
+            opened = self._capture_or_reopen()
+        if _decline_download(opened) is not None:
+            self._leave_download()
+            return
+        if _feed_page(opened) or _task_page(opened) or _surprise_video(opened) is not None:
+            return
+        for _ in range(self.profile.rng.randint(1, 2)):
+            time.sleep(self.profile.rng.uniform(1.5, 4))
+            opened = self._look()
+            if _feed_page(opened) or _task_page(opened):
+                return
+            if self.adb.foreground().partition("/")[0] != PACKAGE:
+                raise TaskError("目标应用已离开前台，保留当前画面")
+            self._content_scroll(opened, down=self.profile.rng.random() < .7)
+        opened = self._look()
+        if _feed_page(opened) or _task_page(opened):
+            return
+        if self.adb.foreground().partition("/")[0] != PACKAGE:
+            raise TaskError("目标应用已离开前台，保留当前画面")
+        self.adb.key("KEYCODE_BACK")
+        time.sleep(self.profile.post_tap(quick=True))
+
     def _content_scroll(self, screen: Screen, *, down: bool) -> None:
         if self.adb.foreground().partition("/")[0] != PACKAGE:
             raise TaskError("目标应用已离开前台，保留当前画面")
@@ -757,6 +921,107 @@ class Toutiao:
         self.adb.swipe(*swipe)
         self.say("滚动查看内容")
         time.sleep(self.profile.swipe_pause())
+
+    def _read_for(self, page: Screen, *, progress: str | None = None) -> Screen:
+        planned = None if progress is None else _read_duration(progress)
+        if planned is None:
+            seconds = self.profile.rng.uniform(60, 90)
+            self.say(f"未读到再看时长，按约 {round(seconds)} 秒阅读")
+        else:
+            seconds = planned
+            amount, unit = _read_remaining(progress)
+            self.say(f"按进度再看{amount}{unit}，本次阅读 {round(seconds)} 秒")
+        deadline = time.monotonic() + seconds
+        down = True
+        away = 0
+        while time.monotonic() < deadline:
+            page = self._look(page)
+            if _task_page(page):
+                if time.monotonic() >= deadline or _visible_read_entry(page) is None:
+                    return page
+                self.say("返回任务页后继续未完成的阅读")
+                page = self._enter_reading(page)
+                away = 0
+                continue
+            if not _feed_page(page):
+                away += 1
+                if away > 6:
+                    page = self._reach_task_page(page)
+                    continue
+                self.say("当前不在信息流，返回后继续浏览")
+                if self.adb.foreground().partition("/")[0] != PACKAGE:
+                    page = self._capture_or_reopen()
+                else:
+                    self.adb.key("KEYCODE_BACK")
+                    time.sleep(self.profile.post_tap(quick=True))
+                    page = self._capture_or_reopen()
+                continue
+            away = 0
+            try:
+                if self.profile.rng.random() < .35:
+                    self._open_article(page)
+                else:
+                    self._scroll_feed(page, down=down)
+                    down = not down
+                    fresh = self._capture()
+                    if _feed_page(fresh):
+                        self._scroll_feed(fresh, down=down)
+                        down = not down
+            except UnstableTarget as error:
+                self.say(f"本次浏览未点中内容：{error}")
+            page = None
+        return self._look()
+
+    def _enter_reading(self, page: Screen) -> Screen:
+        def reading(screen: Screen) -> bool:
+            return _feed_page(screen) or _surprise_video(screen) is not None
+
+        self._tap(page, _visible_read_entry)
+        page = self._wait(lambda screen: reading(screen) or _read_boost_button(screen) is not None,
+                          "未确认进入阅读页或显示翻倍弹窗", look=True)
+        if _read_boost_popup(page) is not None:
+            self._tap(page, _read_boost_button)
+            page = self._wait(reading, "点击翻倍弹窗的「去阅读」后未确认进入阅读页", look=True)
+        return page
+
+    def _find_read(self, screen: Screen, *, allow_done: bool = False) -> Screen | None:
+        previous: tasklist.Fingerprint = {}
+        stationary = 0
+        saw_candidate = False
+        for attempt in range(13):
+            if not _task_page(screen):
+                raise TaskError("查找阅读任务时已离开赚钱任务页，保留当前画面")
+            page = _read_task_page(screen)
+            row = _read_row(page)
+            if allow_done and row is not None:
+                return page
+            if _read_done(page):
+                self.say("看头条赚金币当前已完成")
+                return None
+            if _read_entry(page) is not None:
+                return page
+            saw_candidate = saw_candidate or row is not None or any(
+                re.search(READ_TITLE, _text(line)) or re.fullmatch(READ_BUTTON, _text(line))
+                for line in (*screen.lines, *page.lines)
+            )
+            current = tasklist.fingerprint((line.text, line.x, line.y) for line in screen.lines)
+            stationary = stationary + 1 if tasklist.same_position(previous, current) else 0
+            if stationary >= 2:
+                footer = (_button(screen, TASK_LIST_FOOTER, (.24, .76), (.58, .90))
+                          or _button(page, TASK_LIST_FOOTER, (.24, .76), (.58, .90)))
+                if not saw_candidate and footer is not None and not allow_done:
+                    self.say("已扫描至活动规则，当前没有「看头条赚金币」，跳过")
+                    return None
+                break
+            previous = current
+            if attempt < 12:
+                self._scroll(screen, down=row is None or row.y >= .18, distance=(.17, .23))
+                screen = self.read()
+        if saw_candidate:
+            raise TaskError("未找到看头条赚金币对应的「去阅读」或「去翻倍」按钮")
+        if allow_done:
+            raise TaskError("回到赚钱页后未再看到「看头条赚金币」")
+        raise TaskError("未确认阅读任务列表已扫描到底，保留当前画面")
 
     def _capture_or_reopen(self) -> Screen:
         if self.adb.foreground().partition("/")[0] != PACKAGE:
@@ -834,6 +1099,53 @@ class Toutiao:
                           "点击「立即预约」后未显示「已预约，后可一键领取」", look=True, timeout=20)
         self.say(f"预约完成：{_reserve_done_text(page)}")
         return self._reach_task_page(page), "complete"
+
+    def _return_to_read_task(self, page: Screen) -> Screen:
+        page = self._reach_task_page(self._look(page))
+        found = self._find_read(self.top(page), allow_done=True)
+        if found is None:
+            raise TaskError("回到赚钱页后未再看到「看头条赚金币」")
+        return found
+
+    def _settle_read_progress(self, page: Screen, before: str) -> tuple[Screen, str | None]:
+        after = _read_progress(page)
+        if _read_done(page) or (after is not None and after != before):
+            return page, after
+        timeout = 45
+        deadline = time.monotonic() + timeout
+        self.say("阅读结束，等待任务页更新进度")
+        with progress.countdown(progress.APP_TOUTIAO, self.task, "等待阅读进度刷新", timeout):
+            while (remaining := deadline - time.monotonic()) > 0:
+                time.sleep(min(5.0, remaining))
+                fresh = _read_task_page(self.read())
+                if not _task_page(fresh):
+                    break
+                page = fresh
+                after = _read_progress(page)
+                if _read_done(page) or (after is not None and after != before):
+                    break
+        return page, after
+
+    def _run_read(self, page: Screen) -> tuple[Screen, str]:
+        page = self._find_read(page)
+        if page is None:
+            return self.read(), "skipped"
+        before = _read_progress(page)
+        if before is None:
+            raise TaskError("未读到看头条赚金币的开始前进度")
+        self.say(f"开始前进度：{before}")
+        page = self._enter_reading(page)
+        if _progress_widget(page):
+            self.say("已看到左上角圆形任务进度")
+        page = self._read_for(page, progress=before)
+        page = self._return_to_read_task(page)
+        page, after = self._settle_read_progress(page, before)
+        self.say(f"结束后进度：{after or '未读到'}")
+        if _read_done(page):
+            return page, "complete"
+        if after is None or after == before:
+            return page, "unconfirmed"
+        return page, "complete"
 
     def _find_search(self, screen: Screen) -> Screen:
         previous: tasklist.Fingerprint = {}
@@ -1053,7 +1365,7 @@ class Toutiao:
 
 
 def main(argv: Sequence[str]) -> int:
-    parser = argparse.ArgumentParser(description="今日头条：开宝箱得金币、看广告赚钱、限时预约领金币、搜索得金币")
+    parser = argparse.ArgumentParser(description="今日头条支持" + "、".join(TASKS.values()))
     parser.add_argument("--task", choices=TASKS, required=True)
     parser.add_argument("--serial", help="ADB 设备序列号")
     args = parser.parse_args(argv)

@@ -67,6 +67,7 @@ python scripts/soda.py auto full
 python scripts/douyin_rewards.py --task ad
 python scripts/douyin_rewards.py --task full
 python scripts/kuaishou_rewards.py --open-task 搜索看广告
+python scripts/toutiao_rewards.py --task read
 python scripts/toutiao_rewards.py --task reserve
 python scripts/toutiao_rewards.py --task search --serial 设备序列号
 ```
@@ -79,7 +80,7 @@ python scripts/toutiao_rewards.py --task search --serial 设备序列号
 
 快手 `--open-task` 使用控制台上的任务名：`看广告得金币`、`搜索看广告`。`--dry-run` 只导航并扫描，不领奖。`--minutes 0` 让搜索看广告一直做到结束。
 
-今日头条 `--task`：`chest` 开宝箱得金币，`ad` 看广告赚钱，`reserve` 限时预约领金币，`search` 搜索得金币。
+今日头条 `--task` 支持 `chest` 开宝箱得金币、`ad` 看广告赚钱、`read` 看头条赚金币、`reserve` 限时预约领金币和 `search` 搜索得金币。
 
 ## 汽水音乐
 
@@ -129,8 +130,11 @@ python scripts/toutiao_rewards.py --task search --serial 设备序列号
 |---|---|---|
 | 开宝箱得金币 | `--task chest` | 开启可用宝箱，点看视频再领，核对倒计时和领取成功。 |
 | 看广告赚钱 | `--task ad` | 在「看广告赚钱」同一行点「领福利」，等右上角确认领取成功。 |
+| 看头条赚金币 | `--task read` | 每次执行一个阅读档位。点同一行的「去阅读」或「去翻倍」，按任务提示的时间浏览文章或视频，再回赚钱页核对进度。 |
 | 限时预约领金币 | `--task reserve` | 每天只运行一次。任务行是「今日预约，明日额外获得n金币」且按钮为「去预约」时，进入「天天预约领金币」，点「立即预约」。页面出现「已预约，hh:mm:ss 后可一键领取」后结束。列表或预约页已经是这句倒计时，则跳过，不再点「立即预约」。 |
 | 搜索得金币 | `--task search` | 点同一行的「去搜索」。结果页按右下角「N秒」或「浏览N秒获得」上下滚动，倒计时结束后返回。单独的数字 0 不是倒计时。次数以「完成 n/30」为准，做到 30 次或当日入口消失后结束。按钮须在悬浮宝箱和底栏上方。列表扫到底仍没有这一行，则跳过。 |
+
+阅读任务已完成或确认列表到底且没有该任务时会跳过。阅读结束后最多等待 45 秒刷新进度，进度未变化时记录为未确认。实际到账以任务前后的金币余额为准。
 
 限时预约的金币是次日领取，当天余额可以不变。完成以「已预约，hh:mm:ss 后可一键领取」为准。当天再运行会跳过。没有预约成功的页面证据时记未确认，退出码为 1。
 
