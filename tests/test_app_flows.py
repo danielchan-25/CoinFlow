@@ -1186,6 +1186,90 @@ def test_douyin_ad_state_machine_obeys_threshold_and_confirms_return(monkeypatch
     assert recorded_countdowns == [12]
 
 
+def douyin_split_ad_offer():
+    page = douyin_chest_frame(('领取成功×', .85, .05, .16), ('再看一个视频额外获得', .50, .40, .425),
+                              ('0', .55, .463, .022), ('金币', .624, .47, .055),
+                              ('领取奖励', .50, .541, .16), ('坚持退出', .50, .601, .13), popup=True)
+    page.width, page.height = 720, 1600
+    image = Image.new('RGB', (720, 1600), 'white')
+    draw = ImageDraw.Draw(image)
+    for left in (284, 332, 377):
+        draw.rectangle((left, 697, left + 26, 758), fill='#ff3050')
+    for left in (251, 430, 452):
+        draw.rectangle((left, 738, left + 16, 760), fill='#ff3050')
+    draw.rectangle((184, 821, 533, 911), fill='#ff3050')
+    data = io.BytesIO()
+    image.save(data, format='PNG')
+    page.png = data.getvalue()
+    return page
+
+
+@pytest.mark.parametrize('readings, expected', [
+    (['118', '118'], 118), (['118', '178'], None), (['18'], None), (['0'], None),
+])
+def test_douyin_ad_offer_checks_digit_count_and_two_scales(monkeypatch, readings, expected):
+    page = douyin_split_ad_offer()
+    samples = iter(readings)
+    heights = []
+
+    def recognize(args):
+        with Image.open(args[1]) as strip:
+            heights.append(strip.height)
+        return {'lines': [dict(text=next(samples), x=.1, y=.1, w=.8, h=.8)]}
+
+    monkeypatch.setattr(ocr, 'read_crop', lambda *_: [])
+    monkeypatch.setattr(douyin, '_ocr_helper', recognize)
+    assert douyin._ad_followup_coins(page) == expected
+    assert heights == [68, 80][:len(readings)]
+
+
+def test_douyin_ad_offer_rejects_unrelated_red_digits_and_conflicting_prices(monkeypatch):
+    page = douyin_split_ad_offer()
+    monkeypatch.setattr(ocr, 'read_crop', lambda *_: [])
+    monkeypatch.setattr(douyin, '_ocr_helper', lambda *_: pytest.fail('不应猜测报价'))
+    button = page.lines.pop(4)
+    assert douyin._ad_followup_coins(page) is None
+    page.lines.append(button)
+    page.lines.extend([douyin.ScreenText(text, (.4, .45, .2, .02)) for text in ('99金币', '118金币')])
+    assert douyin._ad_followup_coins(page) is None
+
+
+def test_douyin_unconfirmed_ad_price_never_replays_success_or_guesses_exit(monkeypatch, recorded_countdowns):
+    page = douyin_split_ad_offer()
+    elapsed = []
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: sum(elapsed), sleep=elapsed.append))
+    monkeypatch.setattr(douyin, 'capture', lambda: page)
+    monkeypatch.setattr(douyin, '_ad_followup_coins', lambda _: None)
+    monkeypatch.setattr(douyin, 'diagnose_screen', lambda *args, **kw: None)
+    monkeypatch.setattr(douyin, 'tap_text', lambda *_: pytest.fail('报价不明，不应点击'))
+    with pytest.raises(douyin.UnresolvedScreen, match='已识别续看弹窗'):
+        douyin._watch_ad_rewards(page)
+
+
+def test_douyin_ad_resumes_pending_offer_with_no_second_entry(monkeypatch, recorded_countdowns):
+    offer = douyin_split_ad_offer()
+    playing = douyin_chest_frame(('35秒后可领奖励', .83, .065, .23))
+    success = douyin_chest_frame(('领取成功', .83, .065, .16))
+    small = douyin_chest_frame(('再看一个视频额外获得', .50, .40, .4), ('50金币', .5, .46, .14),
+                               ('领取奖励', .50, .54, .16), ('坚持退出', .5, .60, .12), popup=True)
+    receipt = douyin_chest_frame(('恭喜累计获得奖励', .50, .4, .35), ('开心收下', .5, .58, .15), popup=True)
+    board = douyin_chest_frame(task_page=True)
+    board.balance = lambda: 2200
+    frames = iter((offer, playing, success, small, receipt, board))
+    taps, earnings = [], []
+    monkeypatch.setattr(douyin, 'capture', frames.__next__)
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    monkeypatch.setattr(douyin, '_ad_red_digits', lambda page: 118 if page is offer else None)
+    monkeypatch.setattr(ocr, 'read_crop', lambda *_: [])
+    monkeypatch.setattr(douyin, 'tap_text', lambda line, page: taps.append(line.text))
+    monkeypatch.setattr(douyin, 'start_task_earning', lambda key, before: SimpleNamespace(
+        finish=lambda after, status: earnings.append((key, before, after, status))))
+    assert douyin.run_task('ad')
+    assert taps == ['领取奖励', '领取成功', '坚持退出', '开心收下']
+    assert recorded_countdowns == [35]
+    assert earnings == [('ad', None, 2200, 'complete')]
+
+
 def test_douyin_ad_slip_notice_returns_to_balance_page(monkeypatch, recorded_countdowns):
     def screen(*labels):
         result = object.__new__(douyin.Screen)

@@ -2011,6 +2011,7 @@ def reach_task_page(
     daily_mode: bool = False,
     prepare_task: bool = False,
     settle_video_receipt: bool = False,
+    resume_ad_offer: bool = False,
 ) -> Screen:
     relaunched = False
     latest: Optional[Screen] = None
@@ -2037,6 +2038,8 @@ def reach_task_page(
                 return after
             continue
         if screen.ad_finished():
+            if resume_ad_offer and _ad_offer_present(screen):
+                return screen
             return return_from_finished_ad(screen)
         if screen.target_video_offer() is not None:
             raise RunError("指定视频页有「继续领金币」提示，请先处理该提示")
@@ -3757,9 +3760,62 @@ def _receive_accumulated_reward(screen: Screen) -> Screen:
     raise UnresolvedScreen("累计奖励按钮已点击，弹窗尚未关闭")
 
 
+def _ad_offer_titles(screen: Screen) -> list[ScreenText]:
+    return [line for line in screen.lines if .25 <= line.x <= .75 and .28 <= line.y <= .53
+            and re.search(r"再看(?:一|1)个视频.*(?:额外|获得|领取)", line.text)]
+
+
 def _ad_offer_present(screen: Screen) -> bool:
-    return any(0.25 <= line.x <= 0.75 and 0.28 <= line.y <= 0.53
-               and re.search(r"再看(?:一|1)个视频.*(?:额外|获得|领取)", line.text) for line in screen.lines)
+    return bool(_ad_offer_titles(screen))
+
+
+def _ad_red_digits(screen: Screen) -> int | None:
+    """从续看标题和领取按钮之间提取大号红字，排除小号加号和金币单位。"""
+    if not screen.png or screen.width >= screen.height:
+        return None
+    titles = _ad_offer_titles(screen)
+    button = _confirmed_button(screen, r"领取奖励", y=(.46, .74))
+    if len(titles) != 1 or button is None or not .04 <= button.min_y - titles[0].max_y <= .19:
+        return None
+    from io import BytesIO
+
+    try:
+        from PIL import Image, ImageChops, ImageOps
+
+        box = (round(.23 * screen.width), round((titles[0].max_y + .006) * screen.height),
+               round(.77 * screen.width), round((button.min_y - .028) * screen.height))
+        with Image.open(BytesIO(screen.png)) as source:
+            red, green, _ = source.crop(box).convert("RGB").split()
+        mask = ImageChops.subtract(red, green).point(lambda value: 255 if value >= 100 else 0)
+        digits = []
+        for span in re.finditer(rb"\x01+", bytes(mask.getprojection()[0])):
+            left, right = span.span()
+            bounds = mask.crop((left, 0, right, mask.height)).getbbox()
+            if bounds is None:
+                return None
+            _, top, _, bottom = bounds
+            if .023 <= (bottom - top) / screen.height <= .065:
+                digits.append((left, top, right, bottom))
+        if not 1 <= len(digits) <= 7:
+            return None
+        top, bottom = min(d[1] for d in digits), max(d[3] for d in digits)
+        if any(d[3] - d[1] < .8 * (bottom - top) for d in digits):
+            return None
+        strip = ImageOps.invert(mask.crop((digits[0][0], top, digits[-1][2], bottom)))
+        readings = []
+        with tempfile.TemporaryDirectory(prefix="droidfleet-ocr-") as folder:
+            path = Path(folder) / "amount.png"
+            for height in (28, 40):
+                size = (round(strip.width * height / strip.height), height)
+                scaled = strip.resize(size, Image.Resampling.LANCZOS)
+                ImageOps.expand(scaled, border=20, fill=255).save(path)
+                lines = _payload_lines(_ocr_helper(["ocr", str(path)]))
+                if len(lines) != 1 or not re.fullmatch(rf"[0-9]{{{len(digits)}}}", lines[0].text):
+                    return None
+                readings.append(int(lines[0].text))
+        return readings[0] if readings[0] == readings[1] else None
+    except (ImportError, RunError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
 
 
 def _ad_followup_coins(screen: Screen) -> int | None:
@@ -3784,6 +3840,8 @@ def _ad_followup_coins(screen: Screen) -> int | None:
                   round(.72 * screen.width), round(.52 * screen.height))
         amounts = read(ScreenText(line.text, (line.min_x, line.min_y, line.w, line.h))
                        for line in ocr.read_crop(frame, bounds))
+    if not amounts:
+        return _ad_red_digits(screen)
     return amounts.pop() if len(amounts) == 1 else None
 
 
@@ -3926,6 +3984,8 @@ def _watch_ad_rewards(screen: Screen, *, return_to_video_tier: bool = False, ret
 
             if now - last_known >= 14:
                 if diagnosed:
+                    if offer and not (awaiting_new or declined or return_to_chest):
+                        raise unknown(screen, "已识别续看弹窗，未能核实金币金额或对应按钮", diagnosed=True)
                     raise unknown(screen, "未确认广告倒计时、续看金额或累计结算", diagnosed=True)
                 diagnosed = True
                 decision = diagnose_screen(progress.APP_DOUYIN, "识别广告当前阶段，仅供重新核对", screen.png, timeout=20)
@@ -3940,6 +4000,9 @@ def _watch_ad_rewards(screen: Screen, *, return_to_video_tier: bool = False, ret
 def _run_ad(initial: Screen | None = None, *, entry_page: tuple[Screen, ScreenText] | None = None) -> Screen:
     kind = TaskKind.ad
     page = initial if initial is not None else reach_task_page(prepare_task=True)
+    if entry_page is None and page.ad_finished() and _ad_offer_present(page):
+        task_log.write("继续处理上次广告的续看弹窗")
+        return _watch_ad_rewards(page)
     screen, button = entry_page or _search_reward_entry(page, kind)
     if button is None:
         raise RunError("任务列表里没有「看广告赚金币」入口")
@@ -4065,9 +4128,13 @@ def run_task(key: str, *, prepared: tuple[Screen, Screen, ScreenText] | None = N
     status = "interrupted"
     slipped = False
     try:
-        screen = (prepared[0] if prepared is not None else
-                  _top_task_list(reach_task_page(ignore_rest_reminder=key == "video", prepare_task=True,
-                                                 settle_video_receipt=key == "video")))
+        if prepared is not None:
+            screen = prepared[0]
+        else:
+            screen = reach_task_page(ignore_rest_reminder=key == "video", prepare_task=True,
+                                     settle_video_receipt=key == "video", resume_ad_offer=key == "ad")
+            if not (key == "ad" and screen.ad_finished() and _ad_offer_present(screen)):
+                screen = _top_task_list(screen)
         entry_page = None if prepared is None else (prepared[1], prepared[2])
         before = screen.balance()
         attempt = start_task_earning(key, before)
