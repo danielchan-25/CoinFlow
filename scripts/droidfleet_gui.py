@@ -37,7 +37,7 @@ from PIL import Image, ImageTk
 if not getattr(sys, "frozen", False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from droidfleet import alerts, earnings, log_storage, window_layout
+from droidfleet import alerts, earnings, log_storage, paste, window_layout
 from droidfleet.rules import RuleError, load_rules
 
 APP_NAME = "CoinFlow"
@@ -358,6 +358,10 @@ class ScrcpyMirror:
         self._failure_lock = threading.Lock()
         self._failed = False
 
+    def active(self) -> bool:
+        proc = self.proc
+        return bool(self.hwnd and not self.dead and not self._failed and proc and proc.poll() is None)
+
     def start(self):
         if not SCRCPY:
             self._report_fail("未找到 scrcpy")
@@ -365,6 +369,8 @@ class ScrcpyMirror:
         cmd = [
             SCRCPY, "-s", self.serial,
             "--no-audio", "--stay-awake", "--window-borderless",
+            # 键盘焦点在原生子窗口时由 scrcpy 直接处理 Ctrl+V 并发送 Android PASTE。
+            "--shortcut-mod=lctrl,rctrl,lalt,lsuper",
             # 默认的 direct3d11 渲染器在跨进程 SetParent 后会黑屏/退出，opengl 正常
             "--render-driver=opengl",
             "--no-window-aspect-ratio-lock",
@@ -532,6 +538,9 @@ class PollMirror:
         self.tap_binding = self.canvas.bind("<Button-1>", self._tap)
         self.resize_binding = self.canvas.bind("<Configure>", self._redraw)
 
+    def active(self) -> bool:
+        return not self.stop_event.is_set() and self.displayed is not None
+
     def start(self):
         threading.Thread(target=self._loop, daemon=True).start()
         self.paint_job = self.canvas.after(60, self._paint)
@@ -613,6 +622,7 @@ class PollMirror:
             return
         if not (left <= event.x < left + width and top <= event.y < top + height):
             return
+        self.canvas.focus_set()
         (device_width, device_height), _ = layout
         x = (event.x - left) * device_width // width
         y = (event.y - top) * device_height // height
@@ -1023,6 +1033,7 @@ class App:
         self._mirror_gen = 0
         self._busy_until = 0.0
         self._poll_only: set[str] = set()
+        self._pasting: set[str] = set()
         self.multi_view = False
         self.online_devices: list[str] = []
         self.device_hardware: dict[str, str] = {}
@@ -1168,6 +1179,10 @@ class App:
         self._navigation = navigation = ttk.Frame(toolbar)
         ttk.Button(navigation, text="主页", command=lambda: self.key(3)).pack(side="left", padx=(0, 6))
         ttk.Button(navigation, text="返回", command=lambda: self.key(4)).pack(side="left")
+        self.paste_button = ttk.Button(navigation, text="粘贴到手机", command=self.paste_phone)
+        self.paste_button.pack(side="left", padx=(6, 0))
+        TaskTooltip(self.paste_button, "先点手机输入框，再粘贴电脑剪贴板文本到当前任务设备。副屏请在画面内按 Ctrl+V。")
+        self.root.bind("<Control-v>", self._paste_shortcut, add="+")
         ttk.Label(navigation, textvariable=self.mirror_kind, foreground="#666", width=1,
                   anchor="w").pack(side="left", fill="x", expand=True, padx=(12, 0))
 
@@ -1671,6 +1686,7 @@ class App:
                 tile.destroy()
         if extras:
             self.primary_label.configure(text=f"{self.serial} · 任务设备")
+        self.paste_button.configure(text="粘贴到主屏" if extras else "粘贴到手机")
 
         for serial in extras:
             if serial not in self.extras:
@@ -1723,6 +1739,54 @@ class App:
             return
         threading.Thread(target=lambda: adb_run(["shell", "input", "keyevent", str(code)],
                                                 serial, timeout=8), daemon=True).start()
+
+    def _paste_shortcut(self, event):
+        # 仅接收投屏区域的按键，保留本机输入框、日志和对话框的原有行为。
+        for _, mirror, _ in self.extras.values():
+            if event.widget is mirror.canvas:
+                self.paste_phone(mirror)
+                return "break"
+        if event.widget in (self.stage, self.canvas, self.paste_button) or (
+                event.widget is self.root and isinstance(self.mirror, ScrcpyMirror) and not self.extras):
+            self.paste_phone()
+            return "break"
+
+    def paste_phone(self, mirror: ScrcpyMirror | PollMirror | None = None):
+        mirror = mirror or self.mirror
+        if not mirror or mirror.serial not in self.online_devices or not mirror.active():
+            self.set_status("请先连接手机并等待投屏就绪")
+            return
+        serial = mirror.serial
+        if serial in self._pasting:
+            return
+        if not ADB or not SCRCPY:
+            self.set_status("粘贴到手机需要安装 ADB 和 scrcpy")
+            return
+        try:
+            text = self.root.clipboard_get()
+        except tk.TclError:
+            self.set_status("无法读取剪贴板，请先在电脑上复制文本")
+            return
+        self._pasting.add(serial)
+        self.set_status(f"正在粘贴到 {serial}…")
+
+        def finish(status: str):
+            self._pasting.discard(serial)
+            if mirror.active():
+                self.set_status(status)
+
+        def work():
+            try:
+                paste.paste_text(serial, text, adb=ADB, scrcpy=SCRCPY, env=child_env(),
+                                 active=mirror.active)
+                status = f"已向 {serial} 发送粘贴，请查看手机输入框"
+            except paste.PasteError as error:
+                status = str(error)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                status = "未确认粘贴结果，请检查手机输入框和连接"
+            self._post_ui(finish, status)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def set_status(self, text: str):
         self.mirror_kind.set(text)
