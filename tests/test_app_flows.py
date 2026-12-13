@@ -415,6 +415,89 @@ def test_toutiao_finishes_settlement_when_close_location_is_unstable(monkeypatch
     assert recorded_countdowns == ([3] if receipt_persists else [])
 
 
+def toutiao_offer(amount):
+    return toutiao_page(('领取成功×', .85, .052), ('再看一个视频额外获得', .5, .438),
+                        (amount, .5, .501), ('领取奖励', .5, .593), ('坚持退出', .5, .663),
+                        ('免费下载', .5, .82), ('下载获得10000金币', .5, .73))
+
+
+@pytest.mark.parametrize('key, price', [('ad', '100金币'), ('chest', '1,000金币')])
+def test_toutiao_continues_each_offer_once_then_settles(monkeypatch, recorded_countdowns, key, price):
+    offer = toutiao_offer(price)
+    low = toutiao_offer('99金币')
+    timer = toutiao_page(('50秒后可领取奖励', .85, .05))
+    success = toutiao_page(('领取成功×', .85, .05))
+    receipt = toutiao_page(('恭喜累计获得奖励', .5, .4), ('评价并收下金币', .5, .58))
+    end = toutiao_page(('做任务领金币', .5, .06), ('金币2000', .15, .18))
+    frames = iter((offer, offer, success, timer, success, low, low, receipt, receipt, end))
+    app = toutiao.Toutiao(SimpleNamespace(), toutiao.TASKS[key])
+    actions = []
+    monkeypatch.setattr(app, 'read', frames.__next__)
+    monkeypatch.setattr(app, '_tap', lambda screen, locate: actions.append(locate(screen).text))
+    monkeypatch.setattr(app, '_close_ad', lambda *_: actions.append('关闭广告'))
+    monkeypatch.setattr(toutiao, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    assert app.watch_ad() is end
+    assert actions == ['领取奖励', '关闭广告', '坚持退出', '评价并收下金币']
+    assert recorded_countdowns == [50]
+
+
+def test_toutiao_unverified_or_changed_offer_never_uses_background_amount():
+    assert toutiao._offer_amount(toutiao_offer('金币')) is None
+    assert toutiao._offer_action(toutiao_offer('99金币'), 1000) is None
+    mixed = toutiao_offer('1000金币')
+    mixed.lines.append(ocr.Line('99金币', .5, .50, .1, .02))
+    assert toutiao._offer_amount(mixed) is None
+
+
+def test_toutiao_refreshes_unstable_offer_before_choosing_action(monkeypatch, recorded_countdowns):
+    end = toutiao_page(('做任务领金币', .5, .06), ('金币320', .14, .19))
+    frames = iter((toutiao_offer('1000金币'), toutiao_offer('80金币'), end))
+    app = toutiao.Toutiao(SimpleNamespace(), toutiao.TASKS['chest'])
+    targets = []
+
+    def tap(page, locate):
+        targets.append(locate(page).text)
+        if len(targets) == 1:
+            raise toutiao.UnstableTarget('金额仍在滚动')
+
+    monkeypatch.setattr(app, 'read', frames.__next__)
+    monkeypatch.setattr(app, '_tap', tap)
+    monkeypatch.setattr(toutiao, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    assert app.watch_ad() is end
+    assert targets == ['领取奖励', '坚持退出']
+
+
+@pytest.mark.parametrize('key', ['chest', 'ad'])
+def test_toutiao_restarts_on_pending_offer_without_reopening_task(monkeypatch, key):
+    phone = SimpleNamespace(serial='test', connect=lambda: None)
+    app = toutiao.Toutiao(phone, toutiao.TASKS[key])
+    end = toutiao_page(('做任务领金币', .5, .06), ('金币1234', .14, .18))
+    records = []
+    monkeypatch.setattr(toutiao, 'Adb', lambda _: phone)
+    monkeypatch.setattr(toutiao, 'Toutiao', lambda *_: app)
+    monkeypatch.setattr(app, 'open', lambda: None)
+    monkeypatch.setattr(app, 'read', lambda: toutiao_offer('1000金币'))
+    monkeypatch.setattr(app, 'top', lambda *_: pytest.fail('续看时不能返回任务列表'))
+    monkeypatch.setattr(app, 'watch_ad', lambda: end)
+    monkeypatch.setattr(app, 'settled_coins', lambda screen, status: toutiao._coins(screen))
+    monkeypatch.setattr(toutiao.log, 'init_run', lambda *_: SimpleNamespace(close=lambda **kw: None))
+    monkeypatch.setattr(toutiao.earnings, 'start', lambda name, task, before, **kw: SimpleNamespace(
+        finish=lambda after, status: records.append((before, after, status))))
+    assert toutiao.main(['--task', key]) == 0
+    assert records == [(None, 1234, 'complete')]
+
+
+def test_toutiao_stale_offer_times_out_without_duplicate_click(monkeypatch, recorded_countdowns):
+    app = toutiao.Toutiao(SimpleNamespace(), toutiao.TASKS['chest'])
+    times, actions = [], []
+    monkeypatch.setattr(app, 'read', lambda: toutiao_offer('1000金币'))
+    monkeypatch.setattr(app, '_tap', lambda screen, locate: actions.append(locate(screen).text))
+    monkeypatch.setattr(toutiao, 'time', SimpleNamespace(monotonic=lambda: sum(times), sleep=lambda _: times.append(10)))
+    with pytest.raises(toutiao.TaskError, match='未确认新广告倒计时'):
+        app.watch_ad()
+    assert actions == ['领取奖励']
+
+
 def test_toutiao_can_locate_a_separate_close_glyph_only_after_the_countdown():
     text = ocr.Line('领取成功', .81, .05, .11, .012)
     cross = ocr.Line('×', .91, .05, .021, .010)
@@ -433,15 +516,89 @@ def test_toutiao_ad_row_does_not_use_another_rows_claim_button(monkeypatch):
     assert app.ad_entry(page) is None
 
 
-def test_toutiao_task_page_accepts_the_cash_header():
-    page = toutiao_page(('现金收益>', .18, .12), ('金币114', .16, .18),
+@pytest.mark.parametrize('suffix', ['', '>', '›', '〉', '》', '＞'])
+def test_toutiao_task_page_accepts_the_cash_header(suffix):
+    page = toutiao_page(('现金收益' + suffix, .18, .12), ('金币114', .16, .18),
                         ('首页', .10, .93), ('赚钱', .50, .93))
     assert toutiao._task_page(page)
     assert toutiao._coins(page) == 114
+    assert toutiao._top_summary(toutiao_page(('现金收益' + suffix, .15, .118), ('赚钱', .5, .93)))
     scrolled = toutiao_page(('搜索得金币', .28, .42), ('听书赚金币', .22, .58),
                             ('首页', .10, .93), ('赚钱', .50, .93))
     assert toutiao._task_page(scrolled)
     assert not toutiao._task_page(toutiao_page(('首页', .10, .93), ('赚钱', .50, .93)))
+
+
+@pytest.mark.parametrize('key', ['ad', 'chest'])
+def test_toutiao_top_recognizes_balance_when_header_is_missing(monkeypatch, key):
+    page = toutiao_page(('做任务领金币', .5, .058), ('．金币28', .138, .188),
+                        ('开宝箱得金币', .849, .852), ('看广告赚钱', .85, .31))
+    app = toutiao.Toutiao(SimpleNamespace(), toutiao.TASKS[key])
+    monkeypatch.setattr(app, '_scroll', lambda *a, **kw: pytest.fail('已在顶部'))
+    assert toutiao._coins(app.top(page)) == 28
+
+
+def test_toutiao_top_recovers_header_and_balance_from_crop(monkeypatch):
+    page = toutiao_page(('做任务领金币', .5, .058), ('开宝箱得金币', .849, .852), png=b'frame')
+    app = toutiao.Toutiao(SimpleNamespace(), toutiao.TASKS['chest'])
+
+    def crop(screen, bounds):
+        assert screen is page and bounds[2] < .45 * page.width and bounds[3] < .25 * page.height
+        return [ocr.Line('现金收益〉', .15, .12, .14, .01), ocr.Line('金币1,200', .14, .19, .12, .01)]
+
+    monkeypatch.setattr(ocr, 'read_crop', crop)
+    result = app.top(page)
+    assert toutiao._coins(result) == 1200
+    assert toutiao._chest_entry(result).text == '开宝箱得金币'
+    assert toutiao._coins(page) is None
+
+
+def test_toutiao_top_uses_stationary_shortcut_row_only_with_reading_task(monkeypatch):
+    row = [('做任务领金币', .5, .058), ('走路赚金币', .15, .313), ('吃饭赚金币', .38, .313),
+           ('睡觉赚金币', .62, .314)]
+    assert not toutiao._top_shortcuts(toutiao_page(*row))
+    page = toutiao_page(*row, ('看头条赚金币', .20, .39))
+    app = toutiao.Toutiao(SimpleNamespace(), toutiao.TASKS['ad'])
+    swipes = []
+    monkeypatch.setattr(app, 'read', lambda: page)
+    monkeypatch.setattr(app, '_scroll', lambda screen, down: swipes.append(down))
+    assert app.top(page) is page
+    assert swipes == [False]
+    assert toutiao._coins(page) is None
+
+
+def test_toutiao_top_rechecks_transient_loss_and_the_last_swipe(monkeypatch):
+    header = ('做任务领金币', .5, .06)
+    first = toutiao_page(header, ('搜索得金币', .24, .35))
+    last = toutiao_page(header, ('现金收益〉', .15, .12), ('金币0', .14, .19))
+    frames = iter([toutiao_page(), *([first] * 9), last])
+    app = toutiao.Toutiao(SimpleNamespace(), toutiao.TASKS['ad'])
+    swipes = []
+    monkeypatch.setattr(app, 'read', frames.__next__)
+    monkeypatch.setattr(app, '_scroll', lambda page, down: swipes.append(down))
+    assert app.top(first) is last
+    assert swipes == [False] * 10
+
+
+def test_toutiao_does_not_repeat_failed_top_or_start_task_on_stalled_list(monkeypatch):
+    page = toutiao_page(('做任务领金币', .5, .06), ('开宝箱得金币', .85, .85),
+                        ('看广告赚钱', .23, .34), ('最高得300金币', .23, .37), ('领福利', .84, .35))
+    phone = SimpleNamespace(serial='test', connect=lambda: None)
+    app = toutiao.Toutiao(phone, toutiao.TASKS['ad'])
+    swipes, records = [], []
+    monkeypatch.setattr(toutiao, 'Adb', lambda _: phone)
+    monkeypatch.setattr(toutiao, 'Toutiao', lambda *_: app)
+    monkeypatch.setattr(app, 'read', lambda: page)
+    monkeypatch.setattr(app, 'open', lambda: None)
+    monkeypatch.setattr(app, '_scroll', lambda screen, down: swipes.append(down))
+    monkeypatch.setattr(app, 'run', lambda *_: pytest.fail('顶部未确认，不应启动任务'))
+    monkeypatch.setattr(app, '_capture_or_reopen', lambda: pytest.fail('置顶失败后不应重复导航'))
+    monkeypatch.setattr(toutiao.log, 'init_run', lambda *_: SimpleNamespace(close=lambda **kw: None))
+    monkeypatch.setattr(toutiao.earnings, 'start', lambda *a, **kw: SimpleNamespace(
+        finish=lambda after, status: records.append((after, status))))
+    assert toutiao.main(['--task', 'ad']) == 1
+    assert swipes == [False, False]
+    assert records == [(None, 'unconfirmed')]
 
 
 def test_toutiao_recognizes_floating_chest_near_bottom_and_crops_on_missed_text(monkeypatch):

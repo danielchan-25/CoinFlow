@@ -31,6 +31,8 @@ SEARCH_TITLE = r"搜索(?:得|赚)金[币市].*"
 SEARCH_BUTTON = r"去搜索"
 SEARCH_COUNT = re.compile(r"完成(\d{1,2})\s*[/／]\s*30(?!\d)")
 TASK_LIST_FOOTER = r"如有疑问[，,]?请参考活动规则.{0,18}"
+CASH_HEADER = r"现金收益[>›〉》❯]?"
+COIN_BALANCE = r"[^\w]*金[币市][：:]?([0-9][0-9,]*)"
 Screen = ocr.Screen
 Line = ocr.Line
 Locator = Callable[[Screen], Line | None]
@@ -76,7 +78,7 @@ def _task_page(screen: Screen) -> bool:
         return True
     if _money_tab(screen) is None:
         return False
-    cash = _button(screen, r"现金收益[>›]?", (.04, .55), (.04, .22))
+    cash = _button(screen, CASH_HEADER, (.04, .55), (.04, .22))
     return cash is not None or _task_list_visible(screen)
 
 
@@ -84,8 +86,38 @@ def _coins(screen: Screen) -> int | None:
     if not _task_page(screen):
         return None
     counts = {int(match[1].replace(",", "")) for line in screen.lines if line.x < .39 and .12 < line.y < .24
-              if (match := re.fullmatch(r"[^\w]*金[币市][：:]?([0-9][0-9,]*)", _text(line)))}
+              if (match := re.fullmatch(COIN_BALANCE, _text(line)))}
     return next(iter(counts), None) if len(counts) == 1 else None
+
+
+def _top_summary(screen: Screen) -> Screen | None:
+    """只用任务页左上角的收益区确认顶部，排除固定标题、浮动宝箱和任务报价。"""
+    if not _task_page(screen):
+        return None
+    if _coins(screen) is not None:
+        return screen
+    cash = _button(screen, CASH_HEADER, (.04, .40), (.08, .16))
+    if screen.png:
+        bounds = (round(.02 * screen.width), round(.072 * screen.height),
+                  round(.414 * screen.width), round(.242 * screen.height))
+        extra = [line for line in ocr.read_crop(screen, bounds)
+                 if re.fullmatch(COIN_BALANCE, _text(line))
+                 or (cash is None and re.fullmatch(CASH_HEADER, _text(line)))]
+        if extra:
+            focused = Screen(screen.png, screen.width, screen.height, [*screen.lines, *extra])
+            if _coins(focused) is not None or _button(focused, CASH_HEADER, (.04, .40), (.08, .16)):
+                return focused
+    return screen if cash is not None else None
+
+
+def _top_shortcuts(screen: Screen) -> bool:
+    """顶部三项横向并排，下方是阅读任务。单个固定标题或悬浮按钮不足以证明置顶。"""
+    row = [_button(screen, label + r"赚金[币市]", column, (.25, .38))
+           for label, column in (("走路", (.06, .25)), ("吃饭", (.28, .48)), ("睡觉", (.51, .72)))]
+    positions = [line.y for line in row if line is not None]
+    return (len(positions) == 3 and max(positions) - min(positions) <= .02
+            and _button(screen, r"看头条赚金[币市]", (.06, .46),
+                        (max(positions) + .035, max(positions) + .16)) is not None)
 
 
 def _shortcut_popup(screen: Screen) -> Line | None:
@@ -245,6 +277,48 @@ def _ad_region(screen: Screen) -> Screen:
     bounds = (round(left * screen.width), round(top * screen.height),
               round(right * screen.width), round(bottom * screen.height))
     return Screen(screen.png, screen.width, screen.height, ocr.read_crop(screen, bounds))
+
+
+def _offer_title(screen: Screen) -> Line | None:
+    return _button(screen, r"再看(?:一|1)个视频额外获得", (.28, .72), (.30, .52))
+
+
+def _offer_amount(screen: Screen) -> int | None:
+    title = _offer_title(screen)
+    if title is None:
+        return None
+    pattern = r"\+?([0-9]{1,7}|[0-9]{1,3}(?:,[0-9]{3})+)金[币市]"
+    top, bottom = title.max_y, title.y + .115
+
+    def amounts(lines: list[Line]) -> list[int]:
+        return [int(match[1].replace(",", "")) for line in lines
+                if .32 <= line.x <= .68 and top < line.y < bottom
+                and (match := re.fullmatch(pattern, _text(line)))]
+
+    found = amounts(screen.lines)
+    if not found and screen.png:
+        bounds = (round(.26 * screen.width), round(top * screen.height),
+                  round(.74 * screen.width), round(bottom * screen.height))
+        found = amounts(ocr.read_crop(screen, bounds))
+    return found[0] if len(found) == 1 else None
+
+
+def _offer_action(screen: Screen, amount: int) -> Line | None:
+    if _offer_amount(screen) != amount:
+        return None
+    return _button(screen, "领取奖励" if amount >= 100 else "坚持退出", (.32, .68), (.51, .75))
+
+
+def _ad_receipt(screen: Screen) -> bool:
+    return any(.25 <= line.x <= .75 and .26 <= line.y <= .55 and
+               re.search(r"看广告已累计获得|恭喜(?:已)?累计(?:获得|获取)(?:奖励|金币|[\d+])", _text(line))
+               for line in screen.lines)
+
+
+def _receive_ad(screen: Screen) -> Line | None:
+    if not _ad_receipt(screen):
+        return None
+    return _button(screen, r"评价并(?:收下(?:金币|奖励)?|关闭)|开心收下|收下金币", (.25, .75), (.42, .78))
 
 
 def _search_row(screen: Screen) -> Line | None:
@@ -479,12 +553,26 @@ class Toutiao:
         if not _task_page(page):
             page = self._reach_task_page(page)
         self.say("回到赚钱任务页顶部")
-        for _ in range(10):
-            if _task_page(page) and _button(page, r"现金收益[>›]?", (.04, .40), (.08, .16)):
+        previous: tasklist.Fingerprint = {}
+        stationary = 0
+        for attempt in range(11):
+            if not _task_page(page):
+                page = self.read()
+                if not _task_page(page):
+                    raise TaskError("置顶时离开赚钱任务页，停止滑动")
+            if (summary := _top_summary(page)) is not None:
+                return summary
+            current = tasklist.fingerprint((line.text, line.x, line.y) for line in page.lines)
+            stationary = stationary + 1 if tasklist.same_position(previous, current) else 0
+            if stationary and _top_shortcuts(page):
+                self.say("收益区未读到，已通过顶部快捷任务排列和滚动位置确认置顶")
                 return page
+            if stationary >= 2 or attempt == 10:
+                break
+            previous = current
             self._scroll(page, down=False)
             page = self.read()
-        raise TaskError("未确认赚钱任务页顶部")
+        raise TaskError("未确认赚钱任务页顶部，未读到现金收益或金币余额，保留当前画面")
 
     def wait_for(self, ready: Callable[[Screen], bool], error: str, *, timeout: float = 15) -> Screen:
         return self._wait(ready, error, timeout=timeout, look=False)
@@ -552,19 +640,44 @@ class Toutiao:
                  source: Callable[[], Screen] | None = None) -> Screen:
         finished = done or (lambda screen: _task_page(screen) and not _chest_reward(screen))
         read = source or self.read
+        continuing = False
+        while True:
+            result = self._watch_one_ad(read, finished, continuing)
+            if result is not None:
+                return result
+            continuing = True
+
+    def _watch_one_ad(self, read: Callable[[], Screen], finished: Callable[[Screen], bool],
+                      awaiting_timer: bool) -> Screen | None:
+        """每段独立计时。仅在已点击续看时返回 None，下一段先等新倒计时。"""
         deadline = time.monotonic() + 130
-        receipt_seen = backed = False
+        receipt_seen = backed = declined = collected = False
         with progress.ad_countdown(progress.APP_TOUTIAO, self.task, 130) as observe:
             while time.monotonic() < deadline:
                 screen = read()
                 badge, seconds = _ad_badge(screen)
                 region = screen
-                if seconds is None:
+                if seconds is None and not (_offer_title(screen) or _ad_receipt(screen)):
                     region = _ad_region(screen)
                     cropped_badge, seconds = _ad_badge(region)
                     badge = cropped_badge or badge
                 if seconds is not None:
+                    awaiting_timer = False
                     observe(seconds)
+                elif awaiting_timer:
+                    # 旧弹窗及其背后的「领取成功」可能仍在屏幕上，不能重复操作。
+                    pass
+                elif _ad_receipt(screen):
+                    if not collected and self._try_ad_action(screen, _receive_ad):
+                        receipt_seen = collected = True
+                elif _offer_title(screen):
+                    if not (declined or collected) and (receipt_seen or badge is not None):
+                        amount = _offer_amount(screen)
+                        if amount is not None and self._try_ad_action(screen, lambda page: _offer_action(page, amount)):
+                            self.say(f"续看可得 {amount} 金币，{'继续观看' if amount >= 100 else '低于 100，结束续看'}")
+                            if amount >= 100:
+                                return None
+                            receipt_seen = declined = True
                 elif badge is not None:
                     if not receipt_seen:
                         receipt_seen = True
@@ -579,9 +692,23 @@ class Toutiao:
                 elif receipt_seen and finished(screen):
                     return screen
                 time.sleep(self.profile.poll_delay())
+        if awaiting_timer:
+            raise TaskError("续看后未确认新广告倒计时，保留当前画面")
         if receipt_seen:
             raise TaskError("广告已领取成功，未确认返回赚钱任务页，保留当前画面")
         raise TaskError("未确认广告领取成功或返回赚钱任务页，保留当前画面")
+
+    def _try_ad_action(self, screen: Screen, locate: Locator) -> bool:
+        target = locate(screen)
+        if target is None:
+            return False
+        try:
+            self._tap(screen, locate)
+        except UnstableTarget:
+            # 只有点击前的定位失败可重读；传输异常不能重放输入。
+            self.say(f"「{target.text}」位置暂未确认，重新检查结算页")
+            return False
+        return True
 
     def _close_ad(self, screen: Screen, region: Screen) -> None:
         close = _ad_close(region)
@@ -591,10 +718,7 @@ class Toutiao:
         def locate(page: Screen) -> Line | None:
             return close if page is screen else _ad_close(_ad_region(page))
 
-        try:
-            self._tap(screen, locate)
-        except UnstableTarget:
-            self.say("关闭图标位置暂未确认，继续检查结算页")
+        self._try_ad_action(screen, locate)
 
     def run(self, key: str, page: Screen) -> tuple[Screen, str]:
         if key == "chest":
@@ -947,18 +1071,33 @@ def main(argv: Sequence[str]) -> int:
             adb.serial = online[0]
         adb.connect()
         runner.open()
-        page = runner.top(runner.read())
-        earning = earnings.start(APP, runner.task, _coins(page), task_key=args.task, serial=adb.serial)
-        page, status = runner.run(args.task, page)
+        page = runner.read()
+        badge, seconds = _ad_badge(page)
+        pending_offer = _offer_title(page) is not None and badge is not None and seconds is None
+        if args.task in {"chest", "ad"} and (_ad_receipt(page) or pending_offer):
+            runner.say("继续处理上次广告留下的奖励弹窗")
+            earning = earnings.start(APP, runner.task, None, task_key=args.task, serial=adb.serial)
+            page = runner.watch_ad()
+            status = "complete"
+        else:
+            page = runner.top(page)
+            earning = earnings.start(APP, runner.task, _coins(page), task_key=args.task, serial=adb.serial)
+            page, status = runner.run(args.task, page)
         after = runner.settled_coins(page, status)
     except (TaskError, AdbError, ValueError, OSError, subprocess.SubprocessError) as error:
         runner.say(str(error), level="warn")
         status = "unconfirmed"
-        try:
-            page = runner.top(runner._reach_task_page(runner._capture_or_reopen()))
-            after = _coins(page)
-        except (TaskError, AdbError, ValueError, OSError, subprocess.SubprocessError):
-            pass
+        # 尚未进入任务时没有待结算的收益，避免因置顶失败再次执行整段导航。
+        if earning is not None:
+            try:
+                if args.task in {"chest", "ad"}:
+                    page = runner._capture()
+                else:
+                    page = runner._reach_task_page(runner._capture_or_reopen())
+                if _task_page(page) and not (_offer_title(page) or _ad_receipt(page) or _chest_reward(page)):
+                    after = _coins(runner.top(page))
+            except (TaskError, AdbError, ValueError, OSError, subprocess.SubprocessError):
+                pass
     finally:
         if earning is None:
             earning = earnings.start(APP, runner.task, None, task_key=args.task, serial=adb.serial)
