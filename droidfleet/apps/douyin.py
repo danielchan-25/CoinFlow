@@ -861,7 +861,7 @@ class Screen:
             if len(claims) == 1:
                 return claims[0]
         y_before, y_after = (-.027, .062) if task in (TaskKind.shop, TaskKind.ad) else (-.05, .05)
-        chest = self.daily_text(r"^开(?:宝)?箱得金币$", x=(.72, .97), y=(.79, .92))
+        chest = _chest_label(self.lines)
         found = [
             line for line in self.lines
             if line.x > 0.74 and y_before < line.y - row.y < y_after and line.text.strip() in task.buttons
@@ -3618,18 +3618,54 @@ def _settle_chest(screen: Screen) -> Screen:
     raise unknown(screen, "确认宝箱奖励、滚动金币或后续广告结算")
 
 
+CHEST_X, CHEST_Y = (.67, .98), (.68, .95)
+CHEST_LABEL = r"开(?:宝)?箱(?:得金币)?"
+CHEST_READY = "开宝箱得金币"
+
+
+def _chest_label(lines: Sequence[ScreenText]) -> ScreenText | None:
+    hits = []
+    for line in lines:
+        if not (CHEST_X[0] <= line.x <= CHEST_X[1] and CHEST_Y[0] <= line.y <= CHEST_Y[1]):
+            continue
+        text = re.sub(r"\s+", "", line.text)
+        # 720p 斜体标签会读成「开至葙得金币」，局部 OCR 还可能带上右侧圆角。
+        if re.fullmatch(CHEST_LABEL, text) or (
+            .72 <= line.x <= .95 and .78 <= line.y <= .92
+            and re.fullmatch(r"开[宝至][箱葙]得金[币市][）)]?", text)
+        ):
+            hits.append(ScreenText(CHEST_READY, line.bounds))
+        elif (.78 <= line.x <= .91 and .80 <= line.y <= .92
+              and re.fullmatch(r"(?:\d{1,2}分)?[0-5]?\d[秒耖]后领(?:取)?", text)):
+            hits.append(ScreenText(text.replace("耖", "秒"), line.bounds))
+    return hits[0] if len(hits) == 1 else None
+
+
+def _chest_badge(screen: Screen) -> ScreenText | None:
+    if not _task_list_open(screen):
+        return None
+    if not hasattr(screen, "_chest_entry"):
+        _, chest = _read_task_entry(screen, lambda page: _chest_label(page.lines))
+        if chest is None and screen.png and screen.height > screen.width:
+            frame = ocr.Screen(screen.png, screen.width, screen.height, [])
+            bounds = (round(.69 * screen.width), round(.84 * screen.height),
+                      round(.99 * screen.width), round(.895 * screen.height))
+            cropped = ocr.read_crop(frame, bounds)
+            chest = _chest_label([ScreenText(line.text, (line.min_x, line.min_y, line.w, line.h))
+                                  for line in cropped])
+        screen._chest_entry = chest
+    return screen._chest_entry
+
+
 def run_chest(initial: Screen | None = None) -> Screen:
     screen = initial if initial is not None else _top_task_list(reach_task_page(prepare_task=True))
-    x, y = (0.67, 0.98), (0.68, 0.95)
-    label = r"开(?:宝)?箱(?:得金币)?"
-
-    def locate(page: Screen) -> Optional[ScreenText]:
-        return page.daily_text(f"^{label}$", x=x, y=y) if page.task_page() else None
-
-    screen, chest = _read_task_entry(screen, locate)
+    chest = _chest_badge(screen)
     if chest is not None:
-        tap(chest, screen, locate=lambda page: _read_task_entry(page, locate)[1])
-    elif not _task_list_open(screen) or not tap_named_control(screen, label, x=x, y=y, label="开宝箱"):
+        if chest.text != CHEST_READY:
+            raise DailyTaskSkipped(f"宝箱冷却中，{chest.text}，本次跳过")
+        tap(chest, screen, locate=_chest_badge)
+    elif not _task_list_open(screen) or not tap_named_control(
+            screen, CHEST_LABEL, x=CHEST_X, y=CHEST_Y, label="开宝箱"):
         raise RunError("没有找到可点击的宝箱按钮")
     return _settle_chest(capture())
 

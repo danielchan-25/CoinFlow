@@ -1397,6 +1397,65 @@ def douyin_chest_frame(*labels, task_page=False, popup=False):
     return result
 
 
+def test_douyin_chest_keeps_same_target_across_ocr_variants(monkeypatch):
+    first = douyin_chest_frame(('开至葙得金币', .837, .866, .20), task_page=True)
+    fresh = douyin_chest_frame(('开宝箱得金币', .837, .866, .20), task_page=True)
+    first.width, first.height = fresh.width, fresh.height = 720, 1600
+    frames = iter([fresh, douyin_chest_frame(popup=True)])
+    taps = []
+    monkeypatch.setattr(douyin, 'capture', frames.__next__)
+    monkeypatch.setattr(douyin, 'tap_bounds', lambda bounds, on, text, **kw: taps.append((bounds, on, text)))
+    monkeypatch.setattr(douyin, '_settle_chest', lambda page: page)
+    assert douyin.run_chest(first).popup_suspected()
+    assert taps == [(fresh.lines[0].pixel_bounds(720, 1600), fresh, '开宝箱得金币')]
+
+
+def test_douyin_chest_uses_small_label_crop_when_list_ocr_misses(monkeypatch):
+    page = douyin_chest_frame(('去领取', .87, .754, .10), task_page=True)
+    page.width, page.height, page.png = 720, 1600, b'board'
+    page._focused_list = None
+    crops = []
+
+    def read_crop(frame, bounds):
+        crops.append(bounds)
+        return [ocr.Line('开宝箱得金币）', .853, .867, .23, .028)]
+
+    monkeypatch.setattr(ocr, 'read_crop', read_crop)
+    found = douyin._chest_badge(page)
+    assert found.text == '开宝箱得金币' and found.y == pytest.approx(.867)
+    assert douyin._chest_badge(page) == found
+    assert crops == [(497, 1344, 713, 1432)]
+
+
+@pytest.mark.parametrize('label, x, y, popup', [
+    ('开至葙得金币', .30, .866, False),
+    ('开至葙得金币', .84, .50, False),
+    ('开至葙得金币', .84, .866, True),
+    ('开宝箱得金币明日再来', .84, .866, False),
+    ('去领取', .84, .866, False),
+])
+def test_douyin_chest_requires_uncovered_specific_label(label, x, y, popup):
+    page = douyin_chest_frame((label, x, y, .20), task_page=True, popup=popup)
+    assert douyin._chest_badge(page) is None
+
+
+@pytest.mark.parametrize('timer', ['11分51耖后领', '11分51秒后领', '51秒后领取'])
+def test_douyin_chest_cooldown_skips_without_input(monkeypatch, timer):
+    page = douyin_chest_frame((timer, .838, .866, .196), task_page=True)
+    monkeypatch.setattr(douyin, 'tap', lambda *a, **kw: pytest.fail('不能点击冷却中的宝箱'))
+    monkeypatch.setattr(douyin, 'tap_named_control', lambda *a, **kw: pytest.fail('冷却时不应查找其他入口'))
+    with pytest.raises(douyin.DailyTaskSkipped, match='宝箱冷却中，.*51秒后领'):
+        douyin.run_chest(page)
+
+
+def test_douyin_misread_chest_still_protects_underlying_task_button():
+    page = douyin_chest_frame(('看广告赚金币', .27, .815, .23), ('去领取', .87, .837, .10),
+                              ('开至葙得金币', .837, .866, .20), task_page=True)
+    assert page.button_for(douyin.TaskKind.ad) is None
+    page.lines.pop()
+    assert page.button_for(douyin.TaskKind.ad) is page.lines[1]
+
+
 def test_douyin_chest_waits_for_digits_and_keeps_watching_all_offers(monkeypatch, recorded_countdowns):
     reward = ('获得开宝箱奖励 +12金币', .50, .39, .32)
     chest = ('开宝箱得金币', .87, .84, .13)
