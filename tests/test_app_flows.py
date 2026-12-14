@@ -693,6 +693,138 @@ def test_toutiao_ad_row_does_not_use_another_rows_claim_button(monkeypatch):
     assert app.ad_entry(page) is None
 
 
+def ad_board(y=.717, done=0, balance=139, button='领福利'):
+    return toutiao_page(('做任务领金币', .5, .06), (f'金币{balance}', .17, .188),
+                        ('看广告赚钱0168金币', .30, y), (f'每天可完成10次，已完成{done}／10次', .33, y+.028),
+                        (button, .80, y+.013), ('领福利', .8, .55), ('已完成8/10次', .3, .566))
+
+
+@pytest.fixture
+def ad_trial(monkeypatch, recorded_countdowns):
+    app = toutiao.Toutiao(SimpleNamespace(), toutiao.TASKS['ad'])
+    frames, events, waits = [], [], []
+    monkeypatch.setattr(app, 'read', lambda: frames.pop(0))
+    monkeypatch.setattr(app, '_tap', lambda page, locate: events.append((locate(page).text, locate(page).y)))
+    monkeypatch.setattr(app, '_scroll', lambda page, down, distance: events.append(('滚动', down)))
+    monkeypatch.setattr(app, '_close_ad', lambda *_: events.append(('关闭广告', None)))
+    monkeypatch.setattr(app, 'say', lambda *args, **kwargs: None)
+    monkeypatch.setattr(toutiao, 'time', SimpleNamespace(monotonic=lambda: sum(waits),
+                                                       sleep=lambda _: waits.append(3)))
+    return app, frames, events, waits
+
+
+def test_toutiao_stalled_entry_scrolls_once_and_verifies_new_button(ad_trial, recorded_countdowns):
+    app, frames, events, waits = ad_trial
+    original, moved = ad_board(), ad_board(.388)
+    end = ad_board(.388, 1, 307, '09：57')
+    assert toutiao._ad_progress(original) == (0, 10)
+    assert toutiao._ad_progress(end) == (1, 10)
+    frames.extend([original]*3 + [moved, toutiao_page(('．26秒后可领奖励×', .78, .05)),
+                                  toutiao_page(('领取成功×', .85, .05)), end])
+    assert app.run('ad', original) == (end, 'complete')
+    assert events == [('领福利', .73), ('滚动', True), ('领福利', .401), ('关闭广告', None)]
+    assert recorded_countdowns == [26]
+    assert sum(waits) < 30
+
+
+def test_toutiao_two_failed_entries_skip_without_claiming_a_reward(ad_trial):
+    app, frames, events, waits = ad_trial
+    original, moved = ad_board(), ad_board(.39)
+    frames.extend([original]*3 + [moved]*4)
+    assert app.run('ad', original) == (moved, 'skipped')
+    assert [event[0] for event in events] == ['领福利', '滚动', '领福利']
+    assert sum(waits) < 30
+
+
+def test_toutiao_late_ad_while_relocating_uses_first_timer_without_retry(ad_trial, recorded_countdowns):
+    app, frames, events, _ = ad_trial
+    original = ad_board()
+    end = ad_board(.39, 1, 307, '09：59')
+    frames.extend([original]*3 + [toutiao_page(('3秒后可领奖励×', .78, .05)),
+                                  toutiao_page(('领取成功×', .85, .05)), end])
+    assert app.run('ad', original) == (end, 'complete')
+    assert [event[0] for event in events] == ['领福利', '滚动', '关闭广告']
+    assert recorded_countdowns == [3]
+
+
+def test_toutiao_retry_rechecks_progress_at_tap_time(ad_trial, monkeypatch, recorded_countdowns):
+    app, frames, events, _ = ad_trial
+    original, moved = ad_board(), ad_board(.39)
+    end = ad_board(.39, 1, 307, '09：59')
+    frames.extend([original]*3 + [moved, end, end])
+
+    def tap(page, locate):
+        if page is moved:
+            assert locate(page).text == '领福利'
+            assert locate(end) is None
+            raise toutiao.UnstableTarget('任务行已更新')
+        events.append((locate(page).text, locate(page).y))
+
+    monkeypatch.setattr(app, '_tap', tap)
+    assert app.run('ad', original) == (end, 'complete')
+    assert [event[0] for event in events] == ['领福利', '滚动']
+
+
+def test_toutiao_retry_never_replays_uncertain_input(ad_trial, monkeypatch):
+    app, frames, events, _ = ad_trial
+    original, moved = ad_board(), ad_board(.39)
+    frames.extend([original]*3 + [moved])
+
+    def tap(page, locate):
+        events.append((locate(page).text, locate(page).y))
+        if page is moved:
+            raise device.AdbTransportError('error: closed')
+
+    monkeypatch.setattr(app, '_tap', tap)
+    with pytest.raises(device.AdbTransportError):
+        app.run('ad', original)
+    assert [event[0] for event in events] == ['领福利', '滚动', '领福利']
+
+
+def test_toutiao_does_not_use_previous_ad_progress_for_an_extra_offer(ad_trial):
+    app, frames, events, _ = ad_trial
+    original = ad_board()
+    frames.extend([toutiao_offer('120金币')] + [ad_board(.39, 1, 307, '09：59')]*5)
+    with pytest.raises(toutiao.TaskError, match='不重复点击'):
+        app.run('ad', original)
+    assert [event[0] for event in events] == ['领福利', '领取奖励']
+
+
+def test_toutiao_ad_progress_confirms_missed_receipt_without_another_tap(ad_trial):
+    app, frames, events, _ = ad_trial
+    original, end = ad_board(), ad_board(.39, 1, 307, '09：59')
+    frames.extend([toutiao_page(('2秒后可领奖励', .78, .05)), original, end, end])
+    assert app.run('ad', original) == (end, 'complete')
+    assert events == [('领福利', .73)]
+
+
+@pytest.mark.parametrize('change', ['timer', 'unknown', 'balance', 'transient', 'cooldown', 'unrelated', 'total'])
+def test_toutiao_ad_does_not_retry_after_ambiguous_return(ad_trial, change):
+    app, frames, events, waits = ad_trial
+    original = ad_board()
+    back = ad_board()
+    if change == 'timer':
+        frames.append(toutiao_page(('3秒后可领奖励', .78, .05)))
+    elif change == 'unknown':
+        frames.append(toutiao_page())
+    elif change == 'balance':
+        back = ad_board(balance=300)
+    elif change == 'transient':
+        frames.append(ad_board(balance=300))
+    elif change == 'cooldown':
+        back = ad_board(button='09：50')
+    elif change == 'total':
+        back = ad_board(done=1)
+        back.lines[3].text = '已完成1/20次'
+    else:
+        back.lines[3].text = '广告任务暂不可用'
+    frames.extend([back]*5)
+    with pytest.raises(toutiao.TaskError, match='不重复点击'):
+        app.run('ad', original)
+    assert events == [('领福利', .73)]
+    assert sum(waits) < 30
+
+
 @pytest.mark.parametrize('suffix', ['', '>', '›', '〉', '》', '＞'])
 def test_toutiao_task_page_accepts_the_cash_header(suffix):
     page = toutiao_page(('现金收益' + suffix, .18, .12), ('金币114', .16, .18),

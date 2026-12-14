@@ -24,7 +24,7 @@ AD_CLOSE_GLYPH = r"[×xX✕╳]"
 CHEST_READY = r"开(?:宝)?箱(?:[得领赚]金[币市幣])?"
 CHEST_COOLDOWN = r"(?:(?:\d{1,3}分)?\d{1,2}秒|\d{1,3}[:：]\d{2})(?:后(?:可开|继续))?"
 CHEST_REGION = (.71, .77, .99, .93)
-AD_TITLE = r"看广告(?:赚钱|赚金币)(?:[+＋¥￥0-9,，]*金币)?"
+AD_TITLE = r"看广告(?:赚钱|赚金币)(?:[+＋¥￥0-9,，·.]*金币)?"
 READ_TITLE = r"看头条赚金[币市]"
 READ_BUTTON = r"去阅读|去翻倍"
 READ_DONE = r"已完成|明日再来|已领取"
@@ -52,6 +52,15 @@ class UnstableTarget(TaskError):
 
 class ForegroundChanged(TaskError):
     pass
+
+
+class AdNotStarted(TaskError):
+    """Only raised after repeatedly confirming the unchanged, actionable task row."""
+
+    def __init__(self, page: Screen, button: Line):
+        super().__init__("「领福利」未启动广告")
+        self.page = page
+        self.button = button
 
 
 def _text(line: Line) -> str:
@@ -279,6 +288,79 @@ def _ad_entry(screen: Screen) -> Line | None:
     if (row := _ad_row(screen)) is not None:
         return _button(screen, r"领福利", (.70, .97), (row.y - .028, row.y + .047))
     return None
+
+
+def _ad_progress(screen: Screen) -> tuple[int, int] | None:
+    row = _ad_row(screen)
+    if row is None:
+        return None
+    counts = {(int(match[1]), int(match[2])) for line in screen.lines
+              if .05 <= line.x < .68 and row.y <= line.y <= row.y + .048
+              if (match := re.search(r"已完成(\d{1,3})/(\d{1,3})(?!\d)", _text(line)))}
+    if len(counts) == 1:
+        done, total = counts.pop()
+        if 0 <= done <= total and total > 0:
+            return done, total
+    return None
+
+
+def _same_ad_entry(before: Screen, page: Screen) -> Line | None:
+    """Retry only while the very same task remains available, with unchanged evidence."""
+    if (_ad_badge(page)[0] or _offer_title(page) or _ad_receipt(page)
+            or _dismissible_popup(page) or _chest_reward(page)):
+        return None
+    old, new = _ad_progress(before), _ad_progress(page)
+    balance, now = _coins(before), _coins(page)
+    if balance is not None and now is not None and balance != now:
+        return None
+    if old is not None:
+        if new != old or old[0] >= old[1]:
+            return None
+    else:
+        original, current = _ad_row(before), _ad_row(page)
+        if (new is not None or balance is None or now != balance or original is None or current is None
+                or _text(original) != _text(current)):
+            return None
+    return _ad_entry(page)
+
+
+class _AdBoardCheck:
+    """Distinguish a missed entry tap from a return after the ad started."""
+
+    def __init__(self, entry: Screen | None, *, can_retry: bool):
+        self.entry = entry
+        self.can_retry = can_retry
+        self.balance = _coins(entry) if entry is not None else None
+        self.progress = _ad_progress(entry) if entry is not None else None
+        self.since: float | None = None
+        self.previous: Screen | None = None
+
+    def observe(self, board: Screen | None) -> str | None:
+        if board is None:
+            # 广告、弹窗或未知页一旦出现，即使又回到列表也不再补点。
+            self.can_retry = False
+            self.since = self.previous = None
+            return None
+        previous, self.previous = self.previous, board
+        if self.since is None:
+            self.since = time.monotonic()
+        elapsed = time.monotonic() - self.since
+        if self.entry is not None:
+            before, after = self.progress, _ad_progress(board)
+            balance = _coins(board)
+            if self.balance is not None and balance is not None and balance != self.balance:
+                self.can_retry = False
+            if before and after and before != after:
+                self.can_retry = False
+                if (previous and after == _ad_progress(previous)
+                        and after[1] == before[1] and after[0] > before[0]):
+                    return f"已返回赚钱页，广告进度从 {before[0]}/{before[1]} 增至 {after[0]}/{after[1]}，复核余额"
+            if self.can_retry and elapsed >= 5 and previous and _same_ad_entry(self.entry, previous):
+                if button := _same_ad_entry(self.entry, board):
+                    raise AdNotStarted(board, button)
+        if elapsed >= 10:
+            raise TaskError("已返回赚钱页，未确认广告领取或进度增加，不重复点击")
+        return None
 
 
 def _visible_ad_entry(screen: Screen) -> Line | None:
@@ -736,8 +818,9 @@ class Toutiao:
                 if _button(screen, r"[0-9]{1,2}[:：][0-9]{2}|明日再来|已完成", (.70, .97), (row.y - .028, row.y + .047)):
                     self.say("看广告当前冷却或已完成")
                     return None
-            if _visible_ad_entry(screen) is not None:
-                return screen
+            focused = tasklist.focused_ocr(screen) if _task_page(screen) else None
+            if focused is not None and _ad_entry(focused) is not None:
+                return focused
             current = tasklist.fingerprint((line.text, line.x, line.y) for line in screen.lines)
             if tasklist.same_position(previous, current):
                 break
@@ -746,41 +829,74 @@ class Toutiao:
             screen = self.read()
         raise TaskError("未找到看广告赚钱对应的「领福利」按钮")
 
+    def _run_ad(self, page: Screen) -> tuple[Screen, str]:
+        entry = self.ad_entry(page)
+        if entry is None:
+            return self.read(), "skipped"
+        self._tap(entry, _visible_ad_entry)
+        retried = False
+        while True:
+            try:
+                return self.watch_ad(entry=entry), "complete"
+            except AdNotStarted as error:
+                if retried:
+                    self.say("重试后仍停在原任务行，广告未启动，本次跳过", level="warn")
+                    return error.page, "skipped"
+                self.say("「领福利」后仍在原任务行，进度未变，滚动后重新定位一次")
+                self._scroll(error.page, down=error.button.y >= .52, distance=(.16, .19))
+                fresh = self.read()
+                if not self._try_ad_action(fresh, lambda screen: _same_ad_entry(entry, screen)):
+                    # 入口可能延迟生效，先核对当前画面，不再补点。
+                    return self.watch_ad(entry=entry, initial=fresh), "complete"
+                retried = True
+
     def watch_ad(self, *, done: Callable[[Screen], bool] | None = None,
-                 source: Callable[[], Screen] | None = None) -> Screen:
+                 source: Callable[[], Screen] | None = None, entry: Screen | None = None,
+                 initial: Screen | None = None) -> Screen:
         finished = done or (lambda screen: _task_page(screen) and not _chest_reward(screen))
         read = source or self.read
         continuing = False
         while True:
-            result = self._watch_one_ad(read, finished, continuing)
+            # 续看时的列表进度可能来自上一段，不能当成本段结算依据。
+            check = None
+            if entry is not None:
+                check = _AdBoardCheck(None if continuing else entry, can_retry=not continuing and initial is None)
+            result = self._watch_one_ad(read, finished, continuing, check, initial)
             if result is not None:
                 return result
             continuing = True
+            initial = None
 
     def _watch_one_ad(self, read: Callable[[], Screen], finished: Callable[[Screen], bool],
-                      awaiting_timer: bool) -> Screen | None:
+                      awaiting_timer: bool, check: _AdBoardCheck | None, initial: Screen | None) -> Screen | None:
         """每段独立计时。仅在已点击续看时返回 None，下一段先等新倒计时。"""
         deadline = time.monotonic() + 130
         receipt_seen = backed = declined = collected = False
         with progress.ad_countdown(progress.APP_TOUTIAO, self.task, 130) as observe:
             while time.monotonic() < deadline:
-                screen = read()
+                screen, initial = initial or read(), None
                 badge, seconds = _ad_badge(screen)
+                offer, receipt = _offer_title(screen), _ad_receipt(screen)
                 region = screen
-                if seconds is None and not (_offer_title(screen) or _ad_receipt(screen)):
+                if seconds is None and not (offer or receipt):
                     region = _ad_region(screen)
                     cropped_badge, seconds = _ad_badge(region)
                     badge = cropped_badge or badge
+                if check is not None and not receipt_seen:
+                    on_board = not (badge or receipt or offer) and finished(screen)
+                    if message := check.observe(screen if on_board else None):
+                        self.say(message)
+                        return screen
                 if seconds is not None:
                     awaiting_timer = False
                     observe(seconds)
                 elif awaiting_timer:
                     # 旧弹窗及其背后的「领取成功」可能仍在屏幕上，不能重复操作。
                     pass
-                elif _ad_receipt(screen):
+                elif receipt:
                     if not collected and self._try_ad_action(screen, _receive_ad):
                         receipt_seen = collected = True
-                elif _offer_title(screen):
+                elif offer:
                     if not (declined or collected) and (receipt_seen or badge is not None):
                         amount = _offer_amount(screen)
                         if amount is not None and self._try_ad_action(screen, lambda page: _offer_action(page, amount)):
@@ -855,10 +971,7 @@ class Toutiao:
         elif key == "search":
             return self._run_search(page)
         else:
-            ad = self.ad_entry(page)
-            if ad is None:
-                return self.read(), "skipped"
-            self._tap(ad, _visible_ad_entry)
+            return self._run_ad(page)
         return self.watch_ad(), "complete"
 
     def _scroll_feed(self, screen: Screen, *, down: bool) -> None:
