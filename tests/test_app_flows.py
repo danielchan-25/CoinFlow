@@ -1896,6 +1896,113 @@ def test_douyin_shopping_rechecks_an_interruption_at_settlement(monkeypatch, rec
     assert recorded_countdowns == [0]
 
 
+def shop_zero_panel(*extra, detail='再看0秒可领600金币', y=.617):
+    return douyin_shopping_frame(('嘰任务面板', .487, .523), ('逛街得奖励', .175, .604),
+                                 (detail, .223, .632), ('去浏览', .828, y), *extra)
+
+
+def test_douyin_zero_panel_matches_only_its_own_control():
+    panel = shop_zero_panel(('已完成', .83, .76), ('去浏览', .83, .81))
+    assert not panel.shopping_done_panel()
+    assert panel.shopping_zero_button().y == pytest.approx(.617)
+    assert shop_zero_panel(y=.76).shopping_zero_button() is None
+    assert shop_zero_panel(detail='再看10秒可领600金币').shopping_zero_button() is None
+    assert shop_zero_panel(('去浏览', .86, .62)).shopping_zero_button() is None
+    assert shop_zero_panel(('已完成', .83, .62)).shopping_zero_button() is None
+    assert shop_zero_panel(('恭喜累计获得奖励', .49, .31)).shopping_zero_button() is None
+    assert shop_zero_panel(('领取成功×', .86, .05)).shopping_zero_button() is None
+    assert shop_zero_panel(('网络错误，请检查并重新进入页面', .5, .49)).shopping_zero_button() is None
+    assert shop_zero_panel(('再看2秒可领600金币', .24, .634)).shopping_zero_button() is None
+    assert not douyin_shopping_frame(('去浏览', .83, .62), ('再看0秒可领600金币', .22, .63)).shopping_zero_button()
+
+
+def test_douyin_shopping_zero_panel_after_badge_waits_for_receipt(monkeypatch, recorded_countdowns):
+    zero = douyin_shopping_frame(('0秒', .865, .768))
+    panel = shop_zero_panel()
+    receipt = douyin_shopping_frame(('恭喜累计获得奖励', .5, .31), ('600金币', .5, .39),
+                                    ('评价并收下金币', .5, .65))
+    board = douyin_shopping_frame(('赚钱任务', .50, .06), ('金币收益1172', .19, .12))
+    steps, waits = [], []
+    frames = iter((panel, panel, receipt, board))
+
+    def tap(target, screen, *, quick, locate):
+        assert locate(panel) == target and locate(shop_zero_panel(detail='再看5秒可领600金币')) is None
+        steps.append(target.text)
+
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: sum(waits), sleep=waits.append))
+    monkeypatch.setattr(douyin, 'capture', lambda: next(frames) if steps else zero)
+    monkeypatch.setattr(douyin, 'tap', tap)
+    monkeypatch.setattr(douyin, 'tap_text', lambda line, screen: steps.append(line.text))
+    monkeypatch.setattr(douyin, 'swipe', lambda *a, **kw: pytest.fail('不应滑动任务面板'))
+    assert douyin._settle_shopping_visit(zero, before=0, balance=572) is board
+    assert steps == ['0秒', '去浏览', '评价并收下金币']
+    assert board.balance() == 1172
+
+
+def test_douyin_zero_panel_disappears_during_verification(monkeypatch, recorded_countdowns):
+    receipt = douyin_shopping_frame(('恭喜累计获得奖励', .5, .31), ('开心收下', .5, .65))
+    board = douyin_shopping_frame(('赚钱任务', .50, .06), ('金币收益1172', .19, .12))
+    taps = []
+
+    def changed(*args, **kwargs):
+        raise douyin.UnresolvedScreen('定位时已出现结算弹窗')
+
+    monkeypatch.setattr(douyin, 'capture', iter((receipt, board)).__next__)
+    monkeypatch.setattr(douyin, 'tap', changed)
+    monkeypatch.setattr(douyin, 'tap_text', lambda line, screen: taps.append(line.text))
+    assert douyin.finish_shopping(shop_zero_panel()) is board
+    assert taps == ['开心收下']
+
+
+@pytest.mark.parametrize('after', [572, 1172])
+def test_douyin_stale_zero_panel_rechecks_balance_after_one_tap(monkeypatch, recorded_countdowns, after):
+    panel = shop_zero_panel()
+    board = douyin_shopping_frame(('赚钱任务', .50, .06), ('金币收益572', .19, .12))
+    refreshed = douyin_shopping_frame(('赚钱任务', .50, .06), (f'金币收益{after}', .19, .12))
+    taps, keys, waits = [], [], []
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: sum(waits), sleep=waits.append))
+    monkeypatch.setattr(douyin, 'capture', lambda: refreshed if keys else panel)
+    monkeypatch.setattr(douyin, 'tap', lambda button, *a, **kw: taps.append(button.text))
+    monkeypatch.setattr(douyin, 'input_cmd', lambda *args: keys.append(args))
+    monkeypatch.setattr(douyin, 'reach_task_page', lambda **kw: board)
+    result = douyin._settle_shopping_visit(panel, before=0, balance=572)
+    assert result.balance() == after
+    assert getattr(result, '_reward_unconfirmed', False) == (after == 572)
+    assert taps == ['去浏览'] and keys == [('keyevent', 'KEYCODE_BACK')]
+    assert 10 <= sum(waits) < 15
+
+
+@pytest.mark.parametrize('full', [True, False])
+def test_douyin_resumes_zero_panel_before_scanning_for_new_tasks(monkeypatch, recorded_countdowns, full):
+    panel = shop_zero_panel()
+    receipt = douyin_shopping_frame(('恭喜累计获得奖励', .5, .31), ('开心收下', .5, .65))
+    board = douyin_shopping_frame(('赚钱任务', .5, .06), ('金币收益1172', .19, .12))
+    steps, records = [], []
+
+    def wait(*args):
+        assert 30 < args[-1] <= 31
+        raise KeyboardInterrupt
+
+    def start(key, before):
+        assert key == 'shop' and before is None
+        return SimpleNamespace(finish=lambda after, status: records.append((after, status)))
+
+    monkeypatch.setattr(douyin, 'capture', iter((panel, receipt, board)).__next__)
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    monkeypatch.setattr(douyin, 'tap', lambda button, *a, **kw: steps.append(button.text))
+    monkeypatch.setattr(douyin, 'tap_text', lambda button, screen: steps.append(button.text))
+    monkeypatch.setattr(douyin, 'start_task_earning', start)
+    monkeypatch.setattr(douyin, '_top_task_list', lambda page: pytest.fail('未结算前不应开始巡检'))
+    monkeypatch.setattr(progress, 'wait', wait)
+    if full:
+        with pytest.raises(KeyboardInterrupt):
+            douyin.run_full_auto()
+    else:
+        assert douyin.run_task('shop')
+    assert records == [(1172, 'complete')]
+    assert steps == ['去浏览', '开心收下']
+
+
 def test_douyin_shopping_opens_zero_badge_and_confirms_completed_panel(monkeypatch, recorded_countdowns):
     pending = douyin_shopping_frame(('0秒', .865, .768), ('查看详情', .50, .728))
     panel = douyin_shopping_frame(('任务面板', .50, .52), ('逛街得奖励', .18, .60), ('已完成', .83, .62))

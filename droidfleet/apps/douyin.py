@@ -741,8 +741,29 @@ class Screen:
         return (any("任务面板" in line.text for line in self.lines)
                 and any("逛街得奖励" in line.text for line in self.lines))
 
+    def _shopping_panel_row(self) -> Optional[ScreenText]:
+        # OCR 可能把标题两侧的装饰点合并为「嘰任务面板」。
+        title = _confirmed_button(self, r".{0,3}任务面板.{0,3}", x=(.32, .68), y=(.25, .76))
+        if title is None:
+            return None
+        return _confirmed_button(self, "逛街得奖励", x=(.07, .48), y=(title.y + .035, title.y + .16))
+
     def shopping_done_panel(self) -> bool:
-        return self.shopping_task_panel() and any(line.text == "已完成" for line in self.lines)
+        row = self._shopping_panel_row()
+        return row is not None and _confirmed_button(
+            self, "已完成", x=(.67, .96), y=(row.y - .02, row.y + .042)) is not None
+
+    def shopping_zero_button(self) -> Optional[ScreenText]:
+        row = self._shopping_panel_row()
+        if (row is None or self.task_page() or self.shopping_done_panel() or _accumulated_reward(self)
+                or self.ad_badge() or _ad_offer_present(self) or self.rest_reminder()
+                or self.network_error() or self.reward_rejected()):
+            return None
+        detail = _confirmed_button(self, r"再看\s*\d{1,3}\s*秒可领取?\s*[\d,，]+\s*金[币市]",
+                                   x=(.08, .58), y=(row.y + .008, row.y + .055))
+        if detail is None or not re.match(r"再看\s*0{1,3}\s*秒", detail.text.strip()):
+            return None
+        return _confirmed_button(self, "去浏览", x=(.67, .96), y=(row.y - .02, row.y + .042))
 
     def shopping_popup_suspected(self) -> bool:
         # 逛街卡片的广告正文也会写「每日签到领…」，只识别弹窗区域里的完整文案。
@@ -1808,6 +1829,9 @@ def finish_ad() -> Screen:
 
 
 def finish_shopping(initial: Screen, *, entry_page: tuple[Screen, ScreenText] | None = None) -> Screen:
+    if entry_page is None and initial.shopping_zero_button() is not None:
+        task_log.write("接续上次归零后停留的逛街任务面板")
+        return _settle_shopping_visit(initial, before=None, balance=None)
     kind = TaskKind.shop
     page, entry = entry_page or _search_reward_entry(initial, kind)
     if entry is None:
@@ -1821,7 +1845,8 @@ def finish_shopping(initial: Screen, *, entry_page: tuple[Screen, ScreenText] | 
     balance = page.balance()
 
     def opened(item: Screen) -> bool:
-        return item.shopping_header() or item.read_shopping_badge() is not None or item.shopping_done_panel()
+        return (item.shopping_header() or item.read_shopping_badge() is not None
+                or item.shopping_done_panel() or item.shopping_zero_button() is not None)
 
     def reenter() -> tuple[Screen, bool]:
         task_log.write("按页面提示重新进入逛街", warning=True)
@@ -1849,6 +1874,7 @@ def _settle_shopping_visit(
     down = True
     group = human_profile().rng.randint(2, 4)
     badge_opened = False
+    panel_browsed = False
     panel_done = receipt_claimed = False
     interruption_seen = False
     settlement_network_error = False
@@ -1865,6 +1891,28 @@ def _settle_shopping_visit(
                 task_log.write("逛街任务面板显示「已完成」")
                 panel_done = True
                 break
+            if (browse := screen.shopping_zero_button()) is not None:
+                if not panel_browsed:
+                    task_log.write("逛街任务面板显示「再看0秒」，核对同一行的「去浏览」")
+                    try:
+                        tap(browse, screen, quick=True, locate=Screen.shopping_zero_button)
+                    except ScreenRecognitionError:
+                        # 二次定位时可能已自动弹出奖励。不能继续点击旧坐标。
+                        fresh = capture()
+                        if not (_accumulated_reward(fresh) or fresh.shopping_done_panel() or fresh.task_page()):
+                            raise
+                        screen = fresh
+                        last_timer = 0
+                        continue
+                    panel_browsed = badge_opened = True
+                    last_timer = 0
+                    zero_since = time.monotonic()
+                elif zero_since is not None and now - zero_since >= 10:
+                    task_log.write("逛街面板仍未刷新，不重复点击，返回赚钱页核对进度", warning=True)
+                    break
+                time.sleep(.5)
+                screen = capture()
+                continue
             if screen.task_page():
                 if last_timer is not None:
                     break
@@ -1888,6 +1936,7 @@ def _settle_shopping_visit(
                         last_timer = None
                         zero_since = None
                         badge_opened = False
+                        panel_browsed = False
                         settlement_network_error = False
                         interruption_seen = False
                         last_valid = last_change = last_swipe = time.monotonic()
@@ -1947,7 +1996,8 @@ def _settle_shopping_visit(
             raise unknown(screen, "逛街倒计时或奖励结算超时")
 
     if not screen.task_page():
-        if not (panel_done or receipt_claimed) or _accumulated_reward(screen):
+        stalled_panel = panel_browsed and screen.shopping_zero_button() is not None
+        if not (panel_done or receipt_claimed or stalled_panel) or _accumulated_reward(screen):
             raise UnresolvedScreen("逛街奖励仍未确认收下")
         input_cmd("keyevent", "KEYCODE_BACK")
         screen = reach_task_page(prepare_task=True)
@@ -1957,18 +2007,20 @@ def _settle_shopping_visit(
         return item.task_page() and ((before is not None and completed is not None and completed > before)
                                      or (balance is not None and (item.balance() or 0) > balance))
 
-    if settlement_network_error and not receipt_claimed:
+    if (settlement_network_error or panel_browsed) and not receipt_claimed:
         for _ in range(3):
             if settled(screen):
                 return screen
             time.sleep(0.8)
             screen = capture()
         if not settled(screen):
-            if panel_done or reenter_attempted:
-                task_log.write("逛街页面曾提示网络错误，余额未增加，未确认到账", warning=True)
+            if panel_done or reenter_attempted or panel_browsed:
+                task_log.write("逛街返回后未确认余额或任务进度增加，未确认到账", warning=True)
                 screen._reward_unconfirmed = True
                 return screen
             raise RunError(network_error_message)
+    elif panel_done and not settled(screen):
+        screen._reward_unconfirmed = True
     elif not (panel_done or receipt_claimed):
         screen = wait_for("核对逛街任务到账", 10, until=settled)
     return screen
@@ -2064,6 +2116,7 @@ def reach_task_page(
     settle_video_receipt: bool = False,
     resume_ad_offer: bool = False,
     returning_from_feed: bool = False,
+    resume_shop: bool = False,
 ) -> Screen:
     relaunched = False
     latest: Optional[Screen] = None
@@ -2084,6 +2137,8 @@ def reach_task_page(
         if ignore_rest_reminder and screen.rest_reminder():
             screen = resume_video_after_reminder(screen)
         latest = screen
+        if resume_shop and screen.shopping_zero_button() is not None:
+            return screen
         if settle_video_receipt and (screen.video_reward() or _accumulated_reward(screen)):
             task_log.write("收下上次连续看视频留下的奖励")
             after = _claim_video_tier(screen)
@@ -4278,12 +4333,12 @@ def _run_target_video_keepalive(initial: Screen | None = None) -> Screen:
 
 
 def run_task(key: str, *, prepared: tuple[Screen, Screen, ScreenText] | None = None,
-             pending_offer: Screen | None = None) -> bool:
+             pending_offer: Screen | None = None, pending_shop: Screen | None = None) -> bool:
     if key not in DOUYIN_TASKS:
         raise RunError(f"未知任务：{key}")
     label, _kind = DOUYIN_TASKS[key]
     task_log.begin(None, label=label)
-    if prepared is None and pending_offer is None:
+    if prepared is None and pending_offer is None and pending_shop is None:
         _prepare_screen()
     attempt = None
     connection_lost = False
@@ -4293,7 +4348,12 @@ def run_task(key: str, *, prepared: tuple[Screen, Screen, ScreenText] | None = N
     status = "interrupted"
     slipped = False
     try:
-        if pending_offer is not None:
+        if pending_shop is not None:
+            if (key != "shop" or prepared is not None or pending_offer is not None
+                    or pending_shop.shopping_zero_button() is None):
+                raise UnresolvedScreen("未确认上次逛街任务的归零面板")
+            screen = pending_shop
+        elif pending_offer is not None:
             if (key != "ad" or prepared is not None or not pending_offer.ad_finished()
                     or not _ad_offer_present(pending_offer)):
                 raise UnresolvedScreen("未确认上次广告的续看弹窗")
@@ -4302,8 +4362,10 @@ def run_task(key: str, *, prepared: tuple[Screen, Screen, ScreenText] | None = N
             screen = prepared[0]
         else:
             screen = reach_task_page(ignore_rest_reminder=key == "video", prepare_task=True,
-                                     settle_video_receipt=key == "video", resume_ad_offer=key == "ad")
-            if not (key == "ad" and screen.ad_finished() and _ad_offer_present(screen)):
+                                     settle_video_receipt=key == "video", resume_ad_offer=key == "ad",
+                                     resume_shop=key == "shop")
+            if not ((key == "ad" and screen.ad_finished() and _ad_offer_present(screen))
+                    or (key == "shop" and screen.shopping_zero_button() is not None)):
                 screen = _top_task_list(screen)
         entry_page = None if prepared is None else (prepared[1], prepared[2])
         before = screen.balance()
@@ -4393,7 +4455,13 @@ def run_full_auto() -> bool:
             if (delay := next_start - time.monotonic()) > 0:
                 progress.wait(progress.APP_DOUYIN, "全自动", "等待下一项任务", delay)
             _prepare_screen()
-            current = reach_task_page(prepare_task=True, resume_ad_offer=True)
+            current = reach_task_page(prepare_task=True, resume_ad_offer=True, resume_shop=True)
+            if current.shopping_zero_button() is not None:
+                if not run_task("shop", pending_shop=current):
+                    return False
+                next_start = time.monotonic() + 31
+                ran = True
+                break
             if current.ad_finished() and _ad_offer_present(current):
                 # 先结清上次中断的广告，再从宝箱开始新一轮，避免通用返回流程直接退出续看。
                 if not run_task("ad", pending_offer=current):
