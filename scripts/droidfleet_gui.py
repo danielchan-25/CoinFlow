@@ -680,6 +680,13 @@ DOUYIN_FULL_AUTO = ConsoleTask(
     "full",
 )
 
+TOUTIAO_FULL_AUTO = ConsoleTask(
+    "全自动",
+    "出现今日签到弹窗时先点「看视频领金币」，再按开宝箱得金币 → 看广告赚钱 → 限时预约领金币的顺序循环。"
+    "冷却时跳过，已预约当天不重复，每项结算后至少间隔 31 秒。点「停止脚本」结束。",
+    "full",
+)
+
 SODA_TASKS = (
     ConsoleTask("听歌赚金币", "只处理「待领取」，逐个领取并「开心收下」。", "listen"),
     ConsoleTask("签到得金币", "从福利页打开签到卡，按页面提示完成听歌并核对当天的领奖状态。", "check-in"),
@@ -707,7 +714,7 @@ TOUTIAO_TASKS = (
     ConsoleTask("开宝箱得金币", "开启可用宝箱，点击看视频再领，核对倒计时和领取成功。", "chest"),
     ConsoleTask("看广告赚钱", "在看广告赚钱一行点领福利，等右上角确认领取成功。", "ad"),
     ConsoleTask("看头条赚金币", "点同一行的「去阅读」或「去翻倍」，按「再看」提示浏览，返回赚钱页核对本档进度。", "read"),
-    ConsoleTask("限时预约领金币", "「今日预约，明日额外获得」时点「去预约」，再点「立即预约」。已显示预约倒计时则当天跳过。", "reserve"),
+    ConsoleTask("限时预约领金币", "有昨日预约奖励时先领，再点「继续预约」。首次预约点「去预约」和「立即预约」。已预约则跳过，不开启日历提醒。", "reserve"),
     ConsoleTask("搜索得金币", "点「去搜索」后在结果页按右下角倒计时上下滚动，返回后继续，直到完成 30 次。", "search"),
 )
 
@@ -720,6 +727,7 @@ TASK_TABS = (
 AUTOMATION_TASKS = {
     "soda": (SODA_FULL_AUTO, "签到 → 开宝箱 → 逛街 → 听歌 → 翻卡 → 看视频 → 看广告"),
     "douyin": (DOUYIN_FULL_AUTO, "开宝箱 → 看广告 → 逛街"),
+    "toutiao": (TOUTIAO_FULL_AUTO, "签到弹窗 → 开宝箱 → 看广告 → 限时预约"),
 }
 TASK_COMMANDS = {
     "soda": ("soda.py", "auto"),

@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from droidfleet import device, log, ocr, ollama, rules, safety, session, tasklist
-from droidfleet.apps import douyin, soda_music
+from droidfleet.apps import douyin, soda_music, toutiao
 
 if sys.platform == 'win32':
     from scripts import douyin_ocr, droidfleet_gui as gui
@@ -41,6 +41,17 @@ def test_douyin_full_auto_button_shows_and_dispatches_chest_first():
     console = SimpleNamespace(run_cmd=lambda argv, title, **kwargs: commands.append((argv, title)))
     gui.App._select_task(console, 'douyin', '抖音极速版', task)
     assert commands == [(('douyin_rewards.py', '--task', 'full'), '抖音极速版·全自动')]
+
+
+@windows_only
+def test_toutiao_full_auto_dispatch_and_sequence():
+    task, sequence = gui.AUTOMATION_TASKS['toutiao']
+    assert sequence == '签到弹窗 → 开宝箱 → 看广告 → 限时预约'
+    assert ' → '.join(toutiao.TASKS[key] for key in toutiao.FULL_AUTO_ORDER) in task.detail
+    commands = []
+    console = SimpleNamespace(run_cmd=lambda argv, title, **kw: commands.append((argv, title)))
+    gui.App._select_task(console, 'toutiao', '今日头条', task)
+    assert commands == [(('toutiao_rewards.py', '--task', 'full'), '今日头条·全自动')]
 
 
 @windows_only

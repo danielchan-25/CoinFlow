@@ -63,6 +63,8 @@ adb devices -l
 
 抖音极速版「全自动」按开宝箱得金币 → 看广告赚金币 → 逛街赚钱循环。只执行入口已确认的任务，宝箱冷却时跳过，每项结算后至少间隔 31 秒。
 
+今日头条「全自动」遇到签到弹窗优先看视频签到，随后按开宝箱得金币 → 看广告赚钱 → 限时预约领金币循环。每项结算后至少间隔 31 秒，已预约当天跳过。
+
 界面上的「规则」按钮是当时核对用的短说明。下面各节是当前代码里的任务规则。
 
 ## 命令行
@@ -76,6 +78,7 @@ python scripts/douyin_rewards.py --task ad
 python scripts/douyin_rewards.py --task full
 python scripts/kuaishou_rewards.py --open-task 搜索看广告
 python scripts/toutiao_rewards.py --task read
+python scripts/toutiao_rewards.py --task full
 python scripts/toutiao_rewards.py --task reserve
 python scripts/toutiao_rewards.py --task search --serial 设备序列号
 ```
@@ -88,7 +91,7 @@ python scripts/toutiao_rewards.py --task search --serial 设备序列号
 
 快手 `--open-task` 使用控制台上的任务名：`看广告得金币`、`搜索看广告`。`--dry-run` 只导航并扫描，不领奖。`--minutes 0` 让搜索看广告一直做到结束。
 
-今日头条 `--task` 支持 `chest` 开宝箱得金币、`ad` 看广告赚钱、`read` 看头条赚金币、`reserve` 限时预约领金币和 `search` 搜索得金币。
+今日头条 `--task` 支持 `full` 全自动、`chest` 开宝箱得金币、`ad` 看广告赚钱、`read` 看头条赚金币、`reserve` 限时预约领金币和 `search` 搜索得金币。
 
 ## 汽水音乐
 
@@ -136,6 +139,7 @@ python scripts/toutiao_rewards.py --task search --serial 设备序列号
 
 | 任务 | 命令 | 规则 |
 |---|---|---|
+| 全自动 | `--task full` | 识别「今日签到得N金币」后点「看视频领N金币」，见到签到成功后点「好的」。没有签到弹窗就直接巡检宝箱、广告和预约。若昨日预约奖励弹窗遮挡任务，先处理再继续。点「停止脚本」结束。 |
 | 开宝箱得金币 | `--task chest` | 开启可用宝箱，点看视频再领，核对倒计时和领取成功。 |
 | 看广告赚钱 | `--task ad` | 在「看广告赚钱」同一行点「领福利」，等右上角确认领取成功。 |
 | 看头条赚金币 | `--task read` | 每次执行一个阅读档位。点同一行的「去阅读」或「去翻倍」，按任务提示的时间浏览文章或视频，再回赚钱页核对进度。 |
@@ -144,7 +148,7 @@ python scripts/toutiao_rewards.py --task search --serial 设备序列号
 
 阅读任务已完成或确认列表到底且没有该任务时会跳过。阅读结束后最多等待 45 秒刷新进度，进度未变化时记录为未确认。实际到账以任务前后的金币余额为准。
 
-限时预约的金币是次日领取，当天余额可以不变。完成以「已预约，hh:mm:ss 后可一键领取」为准。当天再运行会跳过。没有预约成功的页面证据时记未确认，退出码为 1。
+昨日已预约时，从「昨日已预约，今日可领奖」弹窗或「一键领预约金币」任务行进入，点「看视频领N金币」。额外续看至少 100 金币才继续。收下后点「继续预约」，核实预约成功或领取倒计时，不开启日历提醒。新预约的金币次日领取，当天余额可以不变。没有预约成功的页面证据时记未确认，退出码为 1。
 
 找不到底部「赚钱」时按返回，直到它出现。返回到桌面后重新打开今日头条。
 
