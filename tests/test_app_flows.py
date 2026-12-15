@@ -2612,6 +2612,53 @@ def test_douyin_merged_avatars_require_live_evidence_and_unobstructed_cross(douy
     assert douyin._ad_overlay_close(live) is None
 
 
+def test_douyin_ad_confirms_garbled_live_header_at_recovery_deadline(
+        monkeypatch, recorded_countdowns, douyin_live_with_merged_avatars):
+    timer = douyin_chest_frame(('29秒后可领取奖励', .83, .05, .23))
+    unknown = douyin_chest_frame(('商品讲解', .5, .75, .2))
+    live = douyin_live_with_merged_avatars
+    live.lines[1:] = [douyin.ScreenText('资艮×', (.785, .054, .174, .016))]
+    wide = douyin_chest_frame(('说点什么', .15, .91, .2))
+    wide.width, wide.height, wide.png, wide.gray = live.width, live.height, live.png, live.gray
+    wide.lines.append(douyin.ScreenText('阝学0一×', (.0375, .0425, .9208, .0419)))
+    success = douyin_chest_frame(('领取成功×', .848, .052, .157))
+    board = douyin_chest_frame(('金币收益', .16, .14, .18), ('3263', .18, .176, .15), task_page=True)
+    clicks, clock, diagnoses = [], [0], []
+
+    def frames():
+        clock[0] = 15
+        yield unknown
+        clock[0] = 30  # 恰在第二次异常检查时才识别到关闭键。
+        yield live
+        assert not clicks
+        yield wide
+        yield success
+        yield board
+
+    def diagnose(*args, **kwargs):
+        diagnoses.append(clock[0])
+        return SimpleNamespace(reason='界面为直播带货场景，无弹窗或倒计时，无需等待或手动操作')
+
+    monkeypatch.setattr(douyin.ocr, 'read_crop', lambda *_: [])
+    monkeypatch.setattr(douyin, 'capture', frames().__next__)
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda _: None))
+    monkeypatch.setattr(douyin, 'diagnose_screen', diagnose)
+    monkeypatch.setattr(douyin, 'input_cmd', lambda *_: pytest.fail('未确认控件不能按返回'))
+    monkeypatch.setattr(douyin, 'tap_bounds', lambda bounds, page, label, **kw: clicks.append((label, bounds)))
+    assert douyin._watch_ad_rewards(timer) is board
+    assert diagnoses == [15] and recorded_countdowns == [29]
+    assert [label for label, _ in clicks] == ['广告或直播页右上角关闭', '领取成功旁的×']
+    left, top, right, bottom = clicks[0][1]
+    assert left < 678 < right and top < 98 < bottom and right - left < 24
+
+
+@pytest.mark.parametrize('text', ['关注×', '还剩8秒×', '立即购买×', '领取奖励×', '资0的'])
+def test_douyin_live_header_keeps_other_controls_blocked(douyin_live_with_merged_avatars, text):
+    live = douyin_live_with_merged_avatars
+    live.lines[1:] = [douyin.ScreenText(text, (.785, .054, .174, .016))]
+    assert douyin._ad_overlay_close(live, live_hint=True) is None
+
+
 def test_douyin_success_cross_requires_finished_badge_and_no_offer():
     separate = douyin_chest_frame(('领取成功', .82, .05, .12), ('×', .92, .05, .02))
     button = douyin._ad_success_control(separate)

@@ -4035,10 +4035,13 @@ def _ad_overlay_close(screen: Screen, *, live_hint: bool = False) -> ScreenText 
             hits.append(_ad_trailing_cross(screen, line))
         elif detail and line.bounds[2] > .12 and re.fullmatch(r"[^\u4e00-\u9fff]{1,16}[×✕✖xX]", text):
             merged.append(line)
-        elif (live and .50 <= line.min_x < .80 and line.bounds[2] > .15
-              and re.fullmatch(r".{1,8}\d[\d.,]{0,6}[万千](?:人观看|观看|人在线)?[×✕✖xX]", text)):
-            # 头像被 OCR 读成汉字时，整屏和局部结果可能是「周02万×」「唧周0，万×」。
-            # 仅在直播间把这类人数行交给下方的图标核验，不按文字框推算点击位置。
+        elif (live and line.bounds[2] > .15 and line.bounds[3] <= .052
+              and .035 <= line.y <= .09 and .92 <= line.max_x <= .985
+              and re.fullmatch(r".{1,18}[×✕✖xX]", text)
+              and not re.search(r"秒|领取|奖励|金币|退出|关注|购买|下单|下载|安装|打开", text)
+              and not safety.check(text[:-1])):
+            # 人数与背景叠加可能读成「资艮×」，也可能把整条直播顶栏合并为一行。
+            # 只为图标核验排除合并行，真实交叉笔画仍须落在行末，其他文字仍遮挡。
             merged.append(line)
     if hits:
         # 局部和整屏 OCR 可能给出同一控件的两份结果，位置不一致时不点。
@@ -4201,9 +4204,10 @@ def _watch_ad_rewards(screen: Screen, *, return_to_video_tier: bool = False, ret
                     success_tapped = diagnosed = live_hint = False
                     last_known = time.monotonic()
                     retry_close_at = last_known + 5
+            # 首次定位可能恰好落在异常退出的边界，给关闭键一次复核机会。
+            confirming_close = candidate is not None and previous_close is None
             previous_close = candidate
-
-            if now - last_known >= 14:
+            if now - last_known >= 14 and not confirming_close:
                 if diagnosed:
                     if offer and not (awaiting_new or declined or return_to_chest):
                         raise unknown(screen, "已识别续看弹窗，未能核实金币金额或对应按钮", diagnosed=True)
