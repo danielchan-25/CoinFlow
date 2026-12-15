@@ -4019,7 +4019,8 @@ def _ad_overlay_close(screen: Screen, *, live_hint: bool = False) -> ScreenText 
             or _ad_offer_present(screen) or _accumulated_reward(screen) or _chest_reward_panel(screen)):
         return None
     header = {line.text.strip() for line in screen.lines if .02 <= line.y <= .18}
-    detail = _ad_live_room(screen) or live_hint or bool(header & {"广告详情", "广告页", "关闭广告", "关闭直播间"})
+    live = _ad_live_room(screen)
+    detail = live or live_hint or bool(header & {"广告详情", "广告页", "关闭广告", "关闭直播间"})
     if not detail and not header & {"广告", "广告反馈"}:
         return None
     hits = []
@@ -4033,6 +4034,11 @@ def _ad_overlay_close(screen: Screen, *, live_hint: bool = False) -> ScreenText 
         elif re.fullmatch(r"(?:更多直播|[\d.万千]+(?:人观看|观看|人在线)?)?[×✕✖xX]", text):
             hits.append(_ad_trailing_cross(screen, line))
         elif detail and line.bounds[2] > .12 and re.fullmatch(r"[^\u4e00-\u9fff]{1,16}[×✕✖xX]", text):
+            merged.append(line)
+        elif (live and .50 <= line.min_x < .80 and line.bounds[2] > .15
+              and re.fullmatch(r".{1,8}\d[\d.,]{0,6}[万千](?:人观看|观看|人在线)?[×✕✖xX]", text)):
+            # 头像被 OCR 读成汉字时，整屏和局部结果可能是「周02万×」「唧周0，万×」。
+            # 仅在直播间把这类人数行交给下方的图标核验，不按文字框推算点击位置。
             merged.append(line)
     if hits:
         # 局部和整屏 OCR 可能给出同一控件的两份结果，位置不一致时不点。

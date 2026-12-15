@@ -2407,6 +2407,70 @@ def test_douyin_garbled_audience_needs_visual_cross_at_end_of_line(monkeypatch):
     assert douyin._ad_overlay_close(live) is None
 
 
+@pytest.fixture
+def douyin_live_with_merged_avatars():
+    live = douyin_chest_frame(('人气榜', .2, .11, .13), ('周02万×', .77, .061, .375),
+                              ('唧周0，万×', .763, .061, .388))
+    live.width, live.height, live.png = 720, 1600, b'live'
+
+    def gray(patch, size):
+        # 模拟右上角的真实交叉笔画，保留图标定位和文字遮挡检查。
+        if abs(patch[1] + patch[3] / 2 - .064) > .001:
+            return None
+        return [255 if abs(x - 22) == abs(y - 20) <= 7 else 0
+                for y in range(size) for x in range(size)]
+
+    live.gray = gray
+    return live
+
+
+def test_douyin_ad_closes_live_after_two_frames_and_settles_low_offer(
+        monkeypatch, recorded_countdowns, douyin_live_with_merged_avatars):
+    live = douyin_live_with_merged_avatars
+    timer = douyin_chest_frame(('7秒后可领奖励', .83, .05, .23))
+    success = douyin_chest_frame(('领取成功×', .848, .052, .157))
+    offer = douyin_chest_frame(('再看一个视频额外获得', .5, .36, .5), ('38金币', .5, .43, .2),
+                               ('坚持退出', .5, .605, .2), popup=True)
+    receipt = douyin_chest_frame(('恭喜累计获得奖励', .5, .39, .42), ('评价并收下金币', .5, .56, .25),
+                                 task_page=True, popup=True)
+    board = douyin_chest_frame(('金币收益', .16, .14, .18), ('1347', .18, .176, .15), task_page=True)
+    taps = []
+
+    def frames():
+        yield live
+        assert not taps
+        yield live
+        yield success
+        yield offer
+        yield receipt
+        yield board
+
+    monkeypatch.setattr(douyin.ocr, 'read_crop', lambda *_: [])
+    monkeypatch.setattr(douyin, 'capture', frames().__next__)
+    monkeypatch.setattr(douyin, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    monkeypatch.setattr(douyin, 'tap_bounds', lambda bounds, page, label, **kw: taps.append((label, bounds)))
+    monkeypatch.setattr(douyin, 'input_cmd', lambda *args: pytest.fail('不应盲按返回'))
+    assert douyin._watch_ad_rewards(timer) is board
+    assert [label for label, _ in taps] == ['广告或直播页右上角关闭', '领取成功旁的×', '坚持退出', '评价并收下金币']
+    left, top, right, bottom = taps[0][1]
+    assert left < 678 < right and top < 98 < bottom
+    assert recorded_countdowns == [7]
+
+
+def test_douyin_merged_avatars_require_live_evidence_and_unobstructed_cross(douyin_live_with_merged_avatars):
+    live = douyin_live_with_merged_avatars
+    assert douyin._ad_overlay_close(live) is not None
+    assert len(live.lines) == 3
+    live.lines.append(douyin.ScreenText('关注', (.91, .05, .06, .023)))
+    assert douyin._ad_overlay_close(live) is None
+    live.lines.pop()
+    marker = live.lines.pop(0)
+    assert douyin._ad_overlay_close(live, live_hint=True) is None
+    live.lines.append(marker)
+    live.gray = lambda patch, size: [0] * (size * size)
+    assert douyin._ad_overlay_close(live) is None
+
+
 def test_douyin_success_cross_requires_finished_badge_and_no_offer():
     separate = douyin_chest_frame(('领取成功', .82, .05, .12), ('×', .92, .05, .02))
     button = douyin._ad_success_control(separate)
