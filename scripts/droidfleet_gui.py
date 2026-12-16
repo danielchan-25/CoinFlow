@@ -57,6 +57,8 @@ SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 SWP_ASYNCWINDOWPOS = 0x4000
 EMBEDDED_RESIZE_INTERVAL_MS = 150
+EMBED_RETRY_SECONDS = (5, 15, 45, 120, 300)
+LOG_LINE_LIMIT = 3000
 ACTIVITY_PANE_WIDTH = 420
 
 user32 = ctypes.windll.user32
@@ -342,6 +344,37 @@ def find_window(title: str, timeout: float = 8.0) -> int | None:
     return None
 
 
+class _JobLimits(ctypes.Structure):
+    """Windows JOBOBJECT_EXTENDED_LIMIT_INFORMATION for embedded scrcpy only."""
+
+    _fields_ = [
+        ("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64),
+        ("flags", wintypes.DWORD), ("min_working_set", ctypes.c_size_t),
+        ("max_working_set", ctypes.c_size_t), ("active_processes", wintypes.DWORD),
+        ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD),
+        ("scheduling", wintypes.DWORD), ("io_counters", ctypes.c_uint64 * 6),
+        ("memory_limits", ctypes.c_size_t * 4),
+    ]
+
+
+def _bind_mirror_lifetime(proc: subprocess.Popen) -> int | None:
+    """Close the embedded mirror on GUI exit, including a forced exit. Leave adb children independent."""
+    kernel = ctypes.windll.kernel32
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    limits = _JobLimits()
+    # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+    limits.flags = 0x2000 | 0x1000
+    handle = wintypes.HANDLE(job)
+    if (kernel.SetInformationJobObject(handle, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+            and kernel.AssignProcessToJobObject(handle, wintypes.HANDLE(int(proc._handle)))):
+        return job
+    kernel.CloseHandle(handle)
+    return None
+
+
 class ScrcpyMirror:
     """把 scrcpy 的窗口挂到 Tk 的 Frame 里。"""
 
@@ -351,6 +384,8 @@ class ScrcpyMirror:
         self.serial = serial
         self.on_fail = on_fail
         self.proc: subprocess.Popen | None = None
+        self._job_handle = None
+        self.attached_at = None
         self.hwnd: int | None = None
         self.texture_size: tuple[int, int] | None = None
         self.resize_job: str | None = None
@@ -386,6 +421,9 @@ class ScrcpyMirror:
             self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                          stderr=subprocess.STDOUT,
                                          creationflags=CREATE_NO_WINDOW, env=child_env())
+            self._job_handle = _bind_mirror_lifetime(self.proc)
+            if not self._job_handle:
+                self.log_file.write(b"WARN: Embedded scrcpy process lifetime binding unavailable\n")
         except (OSError, RuleError, ValueError) as error:
             self._kill_proc()
             self._report_fail(f"scrcpy 启动失败: {error}")
@@ -450,7 +488,7 @@ class ScrcpyMirror:
             self._report_fail("无法将 scrcpy 窗口嵌入控制台")
             return
         self.hwnd = hwnd
-        self.app._embed_fails = 0
+        self.attached_at = time.monotonic()
         self.resize(frame_changed=True)
         # 手机旋转会改变 scrcpy 子窗口，Tk 宿主不一定收到尺寸事件。
         self.resize_job = self.app.root.after(EMBEDDED_RESIZE_INTERVAL_MS, self._sync_bounds)
@@ -488,13 +526,15 @@ class ScrcpyMirror:
         user32.SetWindowPos(hwnd, None, x, y, w, h, flags)
 
     def _kill_proc(self):
-        if self.proc and self.proc.poll() is None:
-            self.proc.terminate()
+        proc, self.proc = self.proc, None
+        if self._job_handle:
+            ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(self._job_handle))
+            self._job_handle = None
+        elif proc and proc.poll() is None:
             try:
-                self.proc.wait(timeout=3)
-            except Exception:
-                self.proc.kill()
-        self.proc = None
+                proc.terminate()
+            except OSError:
+                pass
         log_file = getattr(self, "log_file", None)
         if log_file:
             try:
@@ -508,13 +548,7 @@ class ScrcpyMirror:
         if self.resize_job is not None:
             self.app.root.after_cancel(self.resize_job)
             self.resize_job = None
-        if self.hwnd:
-            # 先把窗口从 Tk 里摘出来，避免切换设备时残留黑块
-            try:
-                user32.SetParent(self.hwnd, 0)
-                user32.ShowWindow(self.hwnd, 0)
-            except Exception:
-                pass
+        # 不在 Tk 线程跨进程等待挂起的子窗口。退出由 _watch 回收。
         self.hwnd = None
         self._kill_proc()
 
@@ -1027,7 +1061,7 @@ class App:
         self.device_var = tk.StringVar()
         self.serial: str | None = None
         self.jobs: dict[str | None, DeviceJob] = {}
-        self.log_queue: queue.Queue[JobOutput | LogStorageUpdate | UiCallback] = queue.Queue()
+        self.log_queue: queue.Queue[JobOutput | LogStorageUpdate | UiCallback] = queue.Queue(maxsize=2048)
         self._alerts: deque[tuple[alerts.Alert, str]] = deque()
         self._alert_scheduled = False
         self.log_device_var = tk.StringVar(value=CONSOLE_LOG)
@@ -1041,7 +1075,7 @@ class App:
         self._embed_fails = 0
         self._mirror_gen = 0
         self._busy_until = 0.0
-        self._poll_only: set[str] = set()
+        self._retry_embed_at: float | None = None
         self._pasting: set[str] = set()
         self._changing_power: set[str] = set()
         self.multi_view = False
@@ -1260,7 +1294,7 @@ class App:
 
         self.log_frame = ttk.Frame(log_area)
         self.log_frame.pack(fill="both", expand=True)
-        self.log_scroll = ttk.Scrollbar(self.log_frame, orient="vertical")
+        self.log_scroll = ttk.Scrollbar(self.log_frame, orient="vertical", command=lambda *args: self.log.yview(*args))
         self.log_scroll.pack(side="right", fill="y")
         self.log = self._log_view(None)
         self._show_log_device(None)
@@ -1540,10 +1574,11 @@ class App:
                 proc = self.mirror.proc
                 dead = proc is None or proc.poll() is not None
             elif isinstance(self.mirror, PollMirror):
-                # 截图轮询超过 12 秒没画面，再试着恢复内嵌投屏
-                dead = time.monotonic() - self.mirror.last_frame > 12
-                if dead:
-                    self._embed_fails = 0
+                # 截图仍在刷新也要恢复实时投屏，连续失败时逐步延长重试间隔。
+                if self._retry_embed_at is not None and time.monotonic() >= self._retry_embed_at:
+                    self.reconnect(retry=True)
+                    return
+                dead = self._retry_embed_at is None and time.monotonic() - self.mirror.last_frame > 12
             if dead and time.monotonic() - self._last_reconnect > 8:
                 self._last_reconnect = time.monotonic()
                 self.reconnect()
@@ -1588,7 +1623,7 @@ class App:
             self.device_var.set(serial)
             self._on_device_selected()
 
-    def reconnect(self):
+    def reconnect(self, *, retry: bool = False):
         serial = self.device_var.get().strip()
         if serial not in self.online_devices:
             return
@@ -1597,7 +1632,8 @@ class App:
         self._busy_until = time.monotonic() + 6
         self.stop_mirror()
         changed = serial != self.serial
-        if changed:
+        self._retry_embed_at = None
+        if changed or not retry:
             self._embed_fails = 0
         self.serial = serial
         self._sync_video_layout()
@@ -1605,10 +1641,6 @@ class App:
         if changed:
             self._show_log_device(serial)
             self._show_device_earnings()
-        if serial in self._poll_only:
-            self.set_status("该设备 scrcpy 不稳定，改用截图轮询")
-            self._start_poll(serial, gen)
-            return
         self.set_status("正在启动投屏…")
 
         def fallback(reason: str):
@@ -1622,22 +1654,18 @@ class App:
     def _on_embed_fail(self, serial: str, gen: int, reason: str):
         if self.serial != serial or gen != self._mirror_gen:
             return
+        now = time.monotonic()
+        if (isinstance(self.mirror, ScrcpyMirror) and self.mirror.attached_at is not None
+                and now - self.mirror.attached_at >= 60):
+            self._embed_fails = 0
         self._embed_fails += 1
-        crashed = "code" in reason and "code 0" not in reason
-        if crashed:
-            # 某些机型（例如 Android 8 的 S8）内嵌会直接崩溃，改用轮询，避免反复黑屏
-            self._poll_only.add(serial)
-            self.set_status("该设备 scrcpy 连不上，已切换为截图轮询")
-            self._start_poll(serial, gen)
-            return
-        if self._embed_fails <= 2:
-            # 多半是另一台设备接入导致 adb 重启，隔几秒重试内嵌
-            self.set_status(f"投屏中断（{reason}），5 秒后重试…")
-            self.root.after(5000,
-                            lambda: self.serial == serial and gen == self._mirror_gen and self.reconnect())
-            return
-        self.set_status(f"scrcpy 内嵌失败（{reason}），改用截图轮询")
+        delay = EMBED_RETRY_SECONDS[min(self._embed_fails, len(EMBED_RETRY_SECONDS)) - 1]
+        self._retry_embed_at = now + delay if SCRCPY else None
+        self._busy_until = now
         self._start_poll(serial, gen)
+        note = f"约 {delay} 秒后重试实时投屏" if SCRCPY else "未安装 scrcpy"
+        self.set_status(f"截图轮询中，{note}")
+        self.append_log(f"[投屏] {reason}，临时切换截图轮询，{note}", device=serial)
 
     def _start_poll(self, serial: str, gen: int):
         if gen != self._mirror_gen:
@@ -1646,7 +1674,6 @@ class App:
         self.canvas.pack(fill="both", expand=True)
         self.mirror = PollMirror(self, self.canvas, serial, lambda r: None)
         self.mirror.start()
-        self.set_status("截图轮询投屏（约 3 帧/秒，可点击操作）")
 
     def _projection_formats(self) -> list[tuple[int, int]]:
         return [self.projection_sizes.get(serial, window_layout.UNKNOWN_DEVICE_SIZE)
@@ -1966,6 +1993,12 @@ class App:
         view = self.log_views.get(device)
         if view is None:
             view = tk.Text(self.log_frame, width=36, height=10, wrap="word", state="disabled", font=self._log_font)
+            # 每次传入 Python 回调都会注册新的 Tcl 命令，只在创建时绑定一次。
+            def scroll(first, last):
+                if self.log is view:
+                    self.log_scroll.set(first, last)
+
+            view.configure(yscrollcommand=scroll)
             view.tag_configure("alert", foreground="#9c3617")
             view.tag_configure("task", font=self._heading_font, foreground="#173654",
                                background="#e6eef6", spacing1=6, spacing3=4)
@@ -1979,13 +2012,11 @@ class App:
     def _show_log_device(self, device: str | None):
         view = self._log_view(device)
         if view is not self.log:
-            self.log.configure(yscrollcommand="")
             self.log.pack_forget()
             self.log = view
         self.visible_log_device = device
         self.log_device_var.set(device or CONSOLE_LOG)
-        self.log.configure(yscrollcommand=self.log_scroll.set)
-        self.log_scroll.configure(command=self.log.yview)
+        self.log_scroll.set(*self.log.yview())
         self.log.pack(side="left", fill="both", expand=True)
         self._refresh_log_choices()
         self._update_stop_button()
@@ -2003,6 +2034,9 @@ class App:
         follow = view.yview()[1] >= 0.999
         view.configure(state="normal")
         view.insert("end", text + "\n", tag)
+        excess = int(view.index("end-1c").split(".")[0]) - 1 - LOG_LINE_LIMIT
+        if excess > 0:
+            view.delete("1.0", f"{excess + 1}.0")
         if follow:
             view.see("end")
         view.configure(state="disabled")
@@ -2036,15 +2070,31 @@ class App:
                 self._alert_scheduled = False
 
     def _post_ui(self, call: Callable[..., None], *args) -> None:
-        self.log_queue.put(UiCallback(call, args))
+        # 投屏启动失败也可能由主线程上报，不能等自己消费队列。
+        try:
+            self.log_queue.put(UiCallback(call, args), block=threading.current_thread() is not threading.main_thread())
+        except queue.Full:
+            self.root.after_idle(call, *args)
 
     def _drain_log(self, count: int):
         settled = False
+        pending: list[str] = []
+        device = None
         for _ in range(count):
             try:
                 output = self.log_queue.get_nowait()
             except queue.Empty:
                 break
+            if isinstance(output, JobOutput) and isinstance(output.entry, str):
+                if pending and device != output.device:
+                    self.append_log("\n".join(pending), device=device)
+                    pending.clear()
+                device = output.device
+                pending.append(output.entry)
+                continue
+            if pending:
+                self.append_log("\n".join(pending), device=device)
+                pending.clear()
             if isinstance(output, UiCallback):
                 output.call(*output.args)
             elif isinstance(output, LogStorageUpdate):
@@ -2055,10 +2105,10 @@ class App:
                 job = self.jobs.get(output.device)
                 if job is not None and job.process.pid == output.pid:
                     self.notify_alert(output.entry, device=output.device, app=job.app)
-            elif isinstance(output.entry, str):
-                self.append_log(output.entry, device=output.device)
             else:
                 settled = self._record_job_update(output) or settled
+        if pending:
+            self.append_log("\n".join(pending), device=device)
         if settled:
             self._refresh_earnings()
 
@@ -2103,8 +2153,8 @@ class App:
             panel.show_live(self.live_coins.get((serial, app)))
 
     def _tick_log(self):
-        self._drain_log(200)
-        self.root.after(120, self._tick_log)
+        self._drain_log(64)
+        self.root.after(120 if self.log_queue.empty() else 12, self._tick_log)
 
     def prune_logs(self):
         if self._scanning_logs:
