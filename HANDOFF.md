@@ -2,11 +2,11 @@
 
 更新时间 2026-12-22。当前分支 `main`。新任务以用户当前要求为准。
 
-## 12 月 22 日 · 准备推送 GitHub 并发布版本
+## 12 月 22 日 · 推送 GitHub 并发布 v0.2.0
 
-- 用户要求推送到 GitHub、创建 Release，并更新 README。README 已补充下载说明、相对 v0.1.0 的更新内容，以及汽水音乐和今日头条的当前任务规则。
+- `main` 已推送到 `origin/main`，当前提交 `931de7d`。README 已补充下载说明、相对 v0.1.0 的更新内容，以及汽水音乐和今日头条的当前任务规则。
 - 本次提交包含 12 月 18 日汽水音乐逛街、听歌、看视频修复，以及 12 月 22 日今日头条开宝箱结算和签到领金币。验证：`python -m pytest -q` 为 439 项通过，另有 2 项粘贴超长文本用例在 Windows 上因环境变量超过 32767 字符报错，与本次改动无关；`python -m droidfleet.rules validate` 通过；`git diff --check` 通过。
-- 推送和 Release 结果待完成后补记。
+- 已发布 [CoinFlow v0.2.0](https://github.com/danielchan-25/CoinFlow/releases/tag/v0.2.0)，附件为 `CoinFlow-v0.2.0-windows-x64.zip` 和 `CoinFlow.exe`。
 
 ## 12 月 22 日 · 今日头条签到领金币
 
