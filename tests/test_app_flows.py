@@ -73,6 +73,48 @@ def test_toutiao_first_signin_uses_video_and_acknowledges_before_chest(monkeypat
     assert recorded_countdowns == [25]
 
 
+def test_toutiao_checkin_row_requires_the_same_line_sign_button():
+    board = ('做任务领金币', .50, .06)
+    ready = toutiao_page(board, ('签到领金币', .21, .49), ('连续签到，奖励更高', .24, .51), ('去签到', .80, .50))
+    done = toutiao_page(board, ('签到领金币', .21, .49), ('明日再来', .80, .50))
+    other = toutiao_page(board, ('签到领金币', .21, .49), ('去领取', .80, .40), ('去签到', .80, .70))
+    popup = toutiao_page(('恭喜获得签到奖励', .50, .29), ('18金币', .50, .35), ('看视频领100金币', .50, .59))
+    assert toutiao._checkin_entry(ready).text == '去签到'
+    assert toutiao._checkin_row_done(done)
+    assert toutiao._checkin_entry(other) is None
+    assert toutiao._signin_video(popup).text == '看视频领100金币'
+    assert toutiao._signin_video(toutiao_page(('看视频领100金币', .50, .59))) is None
+
+
+def test_toutiao_checkin_watches_videos_until_the_row_says_come_back_tomorrow(monkeypatch):
+    board = ('做任务领金币', .50, .06)
+    ready = toutiao_page(board, ('签到领金币', .21, .49), ('去签到', .80, .50), ('金币100', .17, .19))
+    popup = toutiao_page(('恭喜获得签到奖励', .50, .29), ('看视频领100金币', .50, .59))
+    again = toutiao_page(('恭喜获得签到奖励', .50, .29), ('看视频领80金币', .50, .59))
+    end = toutiao_page(board, ('签到领金币', .21, .49), ('明日再来', .80, .50), ('金币268', .17, .19))
+    app = toutiao.Toutiao(SimpleNamespace(), toutiao.TASKS['checkin'])
+    taps, watches = [], []
+    frames = iter((popup, end))
+    monkeypatch.setattr(app, '_find_checkin', lambda page: page if page is ready else end)
+    monkeypatch.setattr(app, 'wait_for', lambda ready_fn, error, timeout=15: popup)
+    monkeypatch.setattr(app, '_tap', lambda page, locate: taps.append(locate(page).text))
+    monkeypatch.setattr(app, 'watch_ad', lambda **kwargs: watches.append(True) or (again if len(watches) == 1 else end))
+    monkeypatch.setattr(app, 'say', lambda *args, **kwargs: None)
+    monkeypatch.setattr(toutiao, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    assert app.run('checkin', ready) == (end, 'complete')
+    assert taps == ['去签到', '看视频领100金币', '看视频领80金币']
+    assert watches == [True, True]
+
+
+def test_toutiao_checkin_skips_when_the_row_already_says_come_back_tomorrow(monkeypatch):
+    done = toutiao_page(('做任务领金币', .50, .06), ('签到领金币', .21, .49), ('明日再来', .80, .50))
+    app = toutiao.Toutiao(SimpleNamespace(), toutiao.TASKS['checkin'])
+    monkeypatch.setattr(app, '_find_checkin', lambda page: page)
+    monkeypatch.setattr(app, '_tap', lambda *_: pytest.fail('今日已签到时不能再点'))
+    monkeypatch.setattr(app, 'say', lambda *args, ** kwargs: None)
+    assert app.run('checkin', done) == (done, 'skipped')
+
+
 def test_toutiao_reserve_claims_yesterday_and_books_without_calendar(monkeypatch):
     board = ('做任务领金币', .50, .06)
     title = ('天天预约领金币', .50, .13)
@@ -713,6 +755,76 @@ def test_toutiao_both_tasks_watch_the_countdown_and_confirm_settlement(monkeypat
     assert toutiao._coins(end) == 458
 
 
+def test_toutiao_chest_video_button_stays_stable_when_the_amount_width_changes():
+    app = toutiao.Toutiao(SimpleNamespace(), toutiao.TASKS['chest'])
+    short = (220.0, 1000.0, 500.0, 1032.0)
+    wide = (196.0, 1001.0, 524.0, 1033.0)
+    moved = (220.0, 1048.0, 500.0, 1080.0)
+    assert app._same_video_button(short, wide)
+    assert not app._same_video_button(short, moved)
+    assert not app.profile.same_bounds(short, wide)
+
+
+def test_toutiao_chest_resumes_open_reward_and_retries_unstable_video_button(monkeypatch):
+    chest = toutiao_page(('恭喜获得宝箱奖励', .50, .33), ('看视频再领500金币', .50, .61))
+    end = toutiao_page(('做任务领金币', .50, .06), ('金币458', .15, .19))
+    app = toutiao.Toutiao(SimpleNamespace(), toutiao.TASKS['chest'])
+    actions = []
+
+    def tap(page, locate):
+        actions.append(locate(page).text)
+        if len(actions) == 1:
+            raise toutiao.UnstableTarget('「看视频再领500金币」位置未确认，保留当前画面')
+
+    monkeypatch.setattr(app, 'read', lambda: chest)
+    monkeypatch.setattr(app, 'say', lambda *args, **kwargs: None)
+    monkeypatch.setattr(app, '_tap', tap)
+    monkeypatch.setattr(app, 'watch_ad', lambda: end)
+    monkeypatch.setattr(toutiao, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    assert app.run('chest', chest) == (end, 'complete')
+    assert actions == ['看视频再领500金币', '看视频再领500金币']
+
+
+def test_toutiao_chest_restarts_on_open_reward_without_returning_to_top(monkeypatch):
+    phone = SimpleNamespace(serial='test', connect=lambda: None)
+    app = toutiao.Toutiao(phone, toutiao.TASKS['chest'])
+    reward = toutiao_page(('恭喜获得宝箱奖励', .50, .33), ('看视频再领500金币', .50, .61))
+    end = toutiao_page(('做任务领金币', .5, .06), ('金币1234', .14, .18))
+    records = []
+    monkeypatch.setattr(toutiao, 'Adb', lambda _: phone)
+    monkeypatch.setattr(toutiao, 'Toutiao', lambda *_: app)
+    monkeypatch.setattr(app, 'open', lambda: None)
+    monkeypatch.setattr(app, 'read', lambda: reward)
+    monkeypatch.setattr(app, 'top', lambda *_: pytest.fail('宝箱奖励弹窗上不能返回任务列表'))
+    monkeypatch.setattr(app, 'run', lambda key, page: (end, 'complete') if key == 'chest' and page is reward
+                        else pytest.fail('应直接接续宝箱奖励'))
+    monkeypatch.setattr(app, 'settled_coins', lambda screen, status: toutiao._coins(screen))
+    monkeypatch.setattr(toutiao.log, 'init_run', lambda *_: SimpleNamespace(close=lambda **kw: None))
+    monkeypatch.setattr(toutiao.earnings, 'start', lambda name, task, before, **kw: SimpleNamespace(
+        finish=lambda after, status: records.append((before, after, status))))
+    assert toutiao.main(['--task', 'chest']) == 0
+    assert records == [(None, 1234, 'complete')]
+
+
+def test_toutiao_full_auto_resumes_open_chest_reward(monkeypatch):
+    reward = toutiao_page(('恭喜获得宝箱奖励', .50, .33), ('看视频再领500金币', .50, .61))
+    app = toutiao.Toutiao(SimpleNamespace(serial='test'), '全自动')
+    seen = []
+    monkeypatch.setattr(app, 'open', lambda: None)
+    monkeypatch.setattr(app, 'read', lambda: reward)
+    monkeypatch.setattr(app, 'top', lambda *_: pytest.fail('宝箱奖励弹窗上不能回到任务页顶部'))
+    monkeypatch.setattr(app, '_reach_task_page', lambda *_: pytest.fail('宝箱奖励弹窗上不能重新找任务页'))
+
+    def auto_item(key, page, before):
+        seen.append((key, page is reward, before))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(app, '_auto_item', auto_item)
+    with pytest.raises(KeyboardInterrupt):
+        app.run_full_auto()
+    assert seen == [('chest', True, None)]
+
+
 @pytest.mark.parametrize('receipt_persists', [False, True])
 def test_toutiao_finishes_settlement_when_close_location_is_unstable(monkeypatch, recorded_countdowns, receipt_persists):
     receipt = toutiao_page(png=b'frame')
@@ -739,6 +851,12 @@ def toutiao_offer(amount):
                         ('免费下载', .5, .82), ('下载获得10000金币', .5, .73))
 
 
+def toutiao_video_offer(amount):
+    return toutiao_page(('领取成功《凶', .851, .051), ('喜已获得', .525, .418),
+                        (amount, .503, .477), (f'看视频再得{amount}', .501, .570),
+                        ('坚持退出', .499, .627), ('立即下载', .500, .946))
+
+
 @pytest.mark.parametrize('key, price', [('ad', '100金币'), ('chest', '1,000金币')])
 def test_toutiao_continues_each_offer_once_then_settles(monkeypatch, recorded_countdowns, key, price):
     offer = toutiao_offer(price)
@@ -759,12 +877,160 @@ def test_toutiao_continues_each_offer_once_then_settles(monkeypatch, recorded_co
     assert recorded_countdowns == [50]
 
 
+def test_toutiao_continues_the_video_again_offer_when_it_quotes_500(monkeypatch, recorded_countdowns):
+    offer = toutiao_video_offer('500金币')
+    low = toutiao_video_offer('51金币')
+    timer = toutiao_page(('50秒后可领取奖励', .85, .05))
+    success = toutiao_page(('领取成功×', .85, .05))
+    receipt = toutiao_page(('恭喜累计获得奖励', .5, .4), ('评价并收下金币', .5, .58))
+    end = toutiao_page(('做任务领金币', .5, .06), ('金币2000', .15, .18))
+    frames = iter((offer, offer, success, timer, success, low, low, receipt, receipt, end))
+    app = toutiao.Toutiao(SimpleNamespace(), toutiao.TASKS['chest'])
+    actions = []
+    monkeypatch.setattr(app, 'read', frames.__next__)
+    monkeypatch.setattr(app, '_tap', lambda screen, locate: actions.append(locate(screen).text))
+    monkeypatch.setattr(app, '_close_ad', lambda *_: actions.append('关闭广告'))
+    monkeypatch.setattr(toutiao, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    assert app.watch_ad() is end
+    assert actions == ['看视频再得500金币', '关闭广告', '坚持退出', '评价并收下金币']
+    assert recorded_countdowns == [50]
+
+
+def test_toutiao_closes_a_live_room_then_settles_the_ad(monkeypatch, recorded_countdowns):
+    live = toutiao_page(('说点什么', .13, .913), png=b'frame')
+    success = toutiao_page(('领取成功×', .765, .039), png=b'frame')
+    cropped = toutiao_page(('领取成功×', .848, .050))
+    end = toutiao_page(('做任务领金币', .5, .06), ('金币2200', .15, .18))
+    frames = iter((live, success, end))
+    live_open = {'value': True}
+    phone = SimpleNamespace(foreground=lambda: toutiao.PACKAGE + (
+        '/com.bytedance.android.openlive.plugin.LivePlayerActivity' if live_open['value'] else '/MainActivity'))
+    app = toutiao.Toutiao(phone, toutiao.TASKS['chest'])
+    actions = []
+
+    def tap(page, locate):
+        target = locate(page)
+        actions.append(target.text)
+        if target.text == '×':
+            live_open['value'] = False
+
+    monkeypatch.setattr(toutiao, '_ad_live_icon', lambda screen: ocr.Line('×', .94, .06, .03, .02) if screen is live else None)
+    monkeypatch.setattr(app, 'read', frames.__next__)
+    monkeypatch.setattr(app, '_tap', tap)
+    monkeypatch.setattr(app, 'say', lambda *args, **kwargs: None)
+    monkeypatch.setattr(ocr, 'read_crop', lambda page, bounds: cropped.lines if page is success else [])
+    monkeypatch.setattr(toutiao, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    assert app.watch_ad() is end
+    assert actions == ['×', '关闭广告']
+
+
+def test_toutiao_closes_live_reward_card_when_success_text_is_unread(monkeypatch):
+    card = toutiao_page(('点击进入直播间', .50, .77), ('直播间观看时长计入奖励时长', .50, .83),
+                        ('进入直播', .81, .93), png=b'frame')
+    playing = toutiao_page(('进入直播', .81, .93), ('22秒后可领奖励×', .78, .05))
+    assert not toutiao._live_reward_card(playing)
+    end = toutiao_page(('做任务领金币', .5, .06), ('金币2200', .15, .18))
+    frames = iter((card, end))
+    phone = SimpleNamespace(foreground=lambda: toutiao.PACKAGE + '/com.ss.android.excitingvideo.ExcitingVideoActivity')
+    app = toutiao.Toutiao(phone, toutiao.TASKS['chest'])
+    actions = []
+    monkeypatch.setattr(toutiao, '_ad_live_icon', lambda screen: ocr.Line('×', .915, .05, .02, .01) if screen is card else None)
+    monkeypatch.setattr(app, 'read', frames.__next__)
+    monkeypatch.setattr(app, '_tap', lambda page, locate: actions.append(locate(page).text))
+    monkeypatch.setattr(app, 'say', lambda *args, **kwargs: None)
+    monkeypatch.setattr(toutiao, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    assert app.watch_ad() is end
+    assert actions == ['关闭广告']
+    assert toutiao._offer_action(card, 200) is None
+
+
+def test_toutiao_resumes_an_unfinished_ad_instead_of_closing_it(monkeypatch, recorded_countdowns):
+    playing = toutiao_page(('22秒后可领奖励×', .78, .05))
+    dialog = toutiao_page(('22秒后可领奖励×', .78, .05), ('再看22秒可领奖励', .50, .38),
+                          ('720金币', .50, .44), ('继续观看', .50, .53), ('坚持退出', .50, .66))
+    success = toutiao_page(('领取成功×', .765, .039), png=b'frame')
+    cropped = toutiao_page(('领取成功×', .848, .050))
+    end = toutiao_page(('做任务领金币', .5, .06), ('金币2200', .15, .18))
+    frames = iter((playing, dialog, success, end))
+    app = toutiao.Toutiao(SimpleNamespace(foreground=lambda: toutiao.PACKAGE + '/Ad'), toutiao.TASKS['chest'])
+    actions = []
+    monkeypatch.setattr(toutiao, '_ad_live_icon', lambda screen: ocr.Line('×', .92, .05, .02, .01))
+    monkeypatch.setattr(app, 'read', frames.__next__)
+    monkeypatch.setattr(app, '_tap', lambda page, locate: actions.append(locate(page).text))
+    monkeypatch.setattr(app, 'say', lambda *args, **kwargs: None)
+    monkeypatch.setattr(ocr, 'read_crop', lambda page, bounds: cropped.lines if page is success else [])
+    monkeypatch.setattr(toutiao, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    assert app.watch_ad() is end
+    assert actions == ['继续观看', '关闭广告']
+    assert recorded_countdowns == [22]
+
+
+def test_toutiao_chest_restarts_on_ad_activity_without_returning_to_top(monkeypatch):
+    phone = SimpleNamespace(serial='test', connect=lambda: None,
+                            foreground=lambda: toutiao.PACKAGE + '/com.ss.android.excitingvideo.ExcitingVideoActivity')
+    app = toutiao.Toutiao(phone, toutiao.TASKS['chest'])
+    card = toutiao_page(('点击进入直播间', .50, .77), ('进入直播', .81, .93))
+    end = toutiao_page(('做任务领金币', .5, .06), ('金币1234', .14, .18))
+    records = []
+    monkeypatch.setattr(toutiao, 'Adb', lambda _: phone)
+    monkeypatch.setattr(toutiao, 'Toutiao', lambda *_: app)
+    monkeypatch.setattr(app, 'open', lambda: None)
+    monkeypatch.setattr(app, 'read', lambda: card)
+    monkeypatch.setattr(app, 'top', lambda *_: pytest.fail('广告页里不能返回任务列表'))
+    monkeypatch.setattr(app, 'watch_ad', lambda: end)
+    monkeypatch.setattr(app, 'settled_coins', lambda screen, status: toutiao._coins(screen))
+    monkeypatch.setattr(toutiao.log, 'init_run', lambda *_: SimpleNamespace(close=lambda **kw: None))
+    monkeypatch.setattr(toutiao.earnings, 'start', lambda name, task, before, **kw: SimpleNamespace(
+        finish=lambda after, status: records.append((before, after, status))))
+    assert toutiao.main(['--task', 'chest']) == 0
+    assert records == [(None, 1234, 'complete')]
+
+
+def test_toutiao_chest_restarts_on_live_room_without_returning_to_top(monkeypatch):
+    phone = SimpleNamespace(serial='test', connect=lambda: None,
+                            foreground=lambda: toutiao.PACKAGE + '/com.bytedance.android.openlive.plugin.LivePlayerActivity')
+    app = toutiao.Toutiao(phone, toutiao.TASKS['chest'])
+    live = toutiao_page(('说点什么', .13, .913))
+    end = toutiao_page(('做任务领金币', .5, .06), ('金币1234', .14, .18))
+    records = []
+    monkeypatch.setattr(toutiao, 'Adb', lambda _: phone)
+    monkeypatch.setattr(toutiao, 'Toutiao', lambda *_: app)
+    monkeypatch.setattr(app, 'open', lambda: None)
+    monkeypatch.setattr(app, 'read', lambda: live)
+    monkeypatch.setattr(app, 'top', lambda *_: pytest.fail('直播间里不能返回任务列表'))
+    monkeypatch.setattr(app, 'watch_ad', lambda: end)
+    monkeypatch.setattr(app, 'settled_coins', lambda screen, status: toutiao._coins(screen))
+    monkeypatch.setattr(toutiao.log, 'init_run', lambda *_: SimpleNamespace(close=lambda **kw: None))
+    monkeypatch.setattr(toutiao.earnings, 'start', lambda name, task, before, **kw: SimpleNamespace(
+        finish=lambda after, status: records.append((before, after, status))))
+    assert toutiao.main(['--task', 'chest']) == 0
+    assert records == [(None, 1234, 'complete')]
+
+
 def test_toutiao_unverified_or_changed_offer_never_uses_background_amount():
     assert toutiao._offer_amount(toutiao_offer('金币')) is None
     assert toutiao._offer_action(toutiao_offer('99金币'), 1000) is None
     mixed = toutiao_offer('1000金币')
     mixed.lines.append(ocr.Line('99金币', .5, .50, .1, .02))
     assert toutiao._offer_amount(mixed) is None
+
+
+def test_toutiao_reads_the_video_again_offer_and_garbled_success_close():
+    high = toutiao_video_offer('500金币')
+    low = toutiao_video_offer('51金币')
+    mixed = toutiao_video_offer('500金币')
+    mixed.lines[3] = ocr.Line('看视频再得200金币', .501, .570, .14, .018)
+    low_button = toutiao_video_offer('500金币')
+    low_button.lines[3] = ocr.Line('看视频再得51金币', .501, .570, .14, .018)
+    assert toutiao._offer_amount(high) == 500
+    assert toutiao._offer_action(high, 500).text == '看视频再得500金币'
+    assert toutiao._offer_action(low, 51).text == '坚持退出'
+    assert toutiao._offer_amount(mixed) == 200
+    assert toutiao._offer_action(mixed, 200).text == '看视频再得200金币'
+    assert toutiao._offer_amount(low_button) == 51
+    assert toutiao._offer_action(low_button, 51).text == '坚持退出'
+    close = toutiao._ad_close(high)
+    assert close is not None and close.text == '关闭广告' and close.x > .90
 
 
 def test_toutiao_refreshes_unstable_offer_before_choosing_action(monkeypatch, recorded_countdowns):
@@ -823,6 +1089,9 @@ def test_toutiao_can_locate_a_separate_close_glyph_only_after_the_countdown():
     assert toutiao._ad_close(page) == ocr.Line('关闭广告', cross.x, cross.y, cross.w, cross.h)
     timer = ocr.Line('3秒后可领取奖励', .77, .05, .18, .012)
     assert toutiao._ad_close(ocr.Screen(b'', 1080, 2400, [timer, cross])) is None
+    garbled = ocr.Line('领取成功《凶', .851, .051, .163, .014)
+    found = toutiao._ad_close(ocr.Screen(b'', 720, 1600, [garbled]))
+    assert found is not None and found.text == '关闭广告' and found.x > garbled.x
 
 
 def test_toutiao_ad_row_does_not_use_another_rows_claim_button(monkeypatch):
@@ -1189,6 +1458,154 @@ def test_soda_merged_end_card_tries_back_once_after_two_closes(monkeypatch):
     assert soda._wait_for_coin_ad(app, counting, feed=False, budget=150, awaiting_new=False,
                                  observe_time=lambda seconds: actions.append(seconds), return_to_reward=True)
     assert actions == [5, '×', '×', 'KEYCODE_BACK']
+
+
+def test_soda_live_icon_accepts_the_header_cross_and_skips_a_square():
+    from io import BytesIO
+
+    from PIL import Image
+
+    image = Image.new("RGB", (720, 1600), (8, 8, 8))
+    pixels = image.load()
+    for y in range(87, 109):
+        for x in range(667, 689):
+            dx, dy = (x - 667) / 21, (y - 87) / 21
+            if abs(dx - dy) <= 0.28 or abs(dx + dy - 1) <= 0.28:
+                pixels[x, y] = (245, 245, 245)
+    for y in range(90, 112):
+        for x in range(500, 522):
+            pixels[x, y] = (245, 245, 245)
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    screen = ocr.Screen(buffer.getvalue(), 720, 1600, [])
+    icon = soda._ad_live_icon(screen)
+    assert icon is not None and icon.text == "×"
+    assert abs(icon.x - 678 / 720) < 0.02
+    assert abs(icon.y - 98 / 1600) < 0.01
+
+
+def test_soda_close_reads_a_garbled_continue_badge():
+    for label in ("反馈警续观看×", "反馈，续观看×"):
+        screen = toutiao_page(("广告", .16, .04), (label, .80, .055))
+        close = soda._ad_close_control(screen)
+        assert close is not None and close.text == "×"
+
+
+def test_soda_unread_watch_page_asks_for_a_return_to_the_task(monkeypatch):
+    blank = toutiao_page(("加载中", .50, .50))
+    board = toutiao_page(("看视频赚金币", .30, .42), ("去完成", .82, .42))
+    monkeypatch.setattr(soda, "_watch_page", lambda screen: "board" if any(
+        line.text == "看视频赚金币" for line in screen.lines) else None)
+    monkeypatch.setattr(soda, "time", SimpleNamespace(monotonic=lambda: 0, sleep=lambda *_args: None))
+    shown = {"screen": blank}
+    app = SimpleNamespace(capture_in_app=lambda: shown["screen"])
+    with pytest.raises(soda.UnknownWatchPage):
+        soda._wait_watch_page(app, blank, failure="点击去完成后未确认进入视频页或出现奖励")
+    shown["screen"] = board
+    with pytest.raises(soda.UnconfirmedAd) as rejected:
+        soda._wait_watch_page(app, board, accept=lambda state, _screen: state != "board",
+                              failure="点击去完成后未确认进入视频页或出现奖励")
+    assert type(rejected.value) is soda.UnconfirmedAd
+
+
+def test_soda_watch_returns_to_the_task_page_when_the_opened_page_is_unreadable(monkeypatch):
+    board = toutiao_page(("看视频赚金币", .30, .42))
+    button = ocr.Line("去完成", .82, .42, .12, .03)
+    anchor = ocr.Line("看视频赚金币", .30, .42, .20, .03)
+    row = soda.FortuneRow(board, anchor, None, button)
+    waits = {"n": 0}
+    backs = []
+
+    def wait(_session, _screen, **_kwargs):
+        waits["n"] += 1
+        if waits["n"] == 1:
+            return "board", board
+        raise soda.UnknownWatchPage("点击去完成后未确认进入视频页或出现奖励，保留当前页面")
+
+    monkeypatch.setattr(soda, "_wait_watch_page", wait)
+    monkeypatch.setattr(soda, "_back_to_watch_page", lambda _session, _failure: backs.append("back") or ("board", board))
+    monkeypatch.setattr(soda, "_fortune_row", lambda _screen, _key: row)
+    monkeypatch.setattr(soda, "_watch_claim_target", lambda _row: None)
+    monkeypatch.setattr(soda, "_watch_remaining", lambda _row: 12)
+    monkeypatch.setattr(soda, "report", lambda *_args, **_kwargs: None)
+    taps = []
+    app = SimpleNamespace(capture_in_app=lambda: board, tap_line=lambda line, _page: taps.append(line.text))
+    with pytest.raises(soda.UnconfirmedAd, match="点击去完成后未确认进入视频页或出现奖励"):
+        soda._task_watch(app, initial=board)
+    assert taps == ["去完成", "去完成"]
+    assert backs == ["back", "back"]
+
+
+def test_soda_watch_ad_closes_a_live_room_before_any_countdown(monkeypatch):
+    from io import BytesIO
+
+    from PIL import Image
+
+    image = Image.new("RGB", (720, 1600), (8, 8, 8))
+    pixels = image.load()
+    for y in range(87, 109):
+        for x in range(667, 689):
+            dx, dy = (x - 667) / 21, (y - 87) / 21
+            if abs(dx - dy) <= 0.28 or abs(dx + dy - 1) <= 0.28:
+                pixels[x, y] = (245, 245, 245)
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    live = ocr.Screen(buffer.getvalue(), 720, 1600, [ocr.Line("说点什么", .20, .92, .12, .02)])
+    reward = toutiao_page(("恭喜看视频获得奖励", .50, .40), ("开心收下", .50, .58))
+    frames = iter((live, reward))
+    taps = []
+    elapsed = []
+    app = SimpleNamespace(
+        capture_in_app=lambda: next(frames),
+        check_foreground=lambda: None,
+        adb=SimpleNamespace(foreground=lambda: "com.luna.music/com.luna.biz.live.plugin.LunaDefaultLivePlayerActivity",
+                            key=lambda name: None),
+        tap_line=lambda line, page: taps.append(line.text),
+    )
+    monkeypatch.setattr(soda, "time", SimpleNamespace(monotonic=lambda: sum(elapsed), sleep=elapsed.append))
+    assert soda._wait_for_coin_ad(app, live, feed=False, budget=30, awaiting_new=False,
+                                  observe_time=lambda _seconds: None, return_to_reward=True)
+    assert taps == ["×"]
+
+
+def test_soda_watch_page_settles_a_live_room_before_browsing(monkeypatch):
+    live = toutiao_page(("说点什么", .20, .92))
+    board = toutiao_page(("看视频赚金币", .30, .40), ("去完成", .80, .40))
+    frames = iter((board,))
+    watched = []
+    still_live = {"value": True}
+    session = SimpleNamespace(capture_in_app=frames.__next__)
+
+    def player(_session):
+        return still_live["value"]
+
+    def watch(*_args, **kwargs):
+        watched.append(kwargs)
+        still_live["value"] = False
+
+    monkeypatch.setattr(soda, "_soda_live_player", player)
+    monkeypatch.setattr(soda, "_ad_live_icon", lambda screen: ocr.Line("×", .94, .06, .03, .02) if screen is live else None)
+    monkeypatch.setattr(soda, "_watch_ad", watch)
+    monkeypatch.setattr(soda, "_watch_page", lambda screen: "board" if screen is board else None)
+    page, screen = soda._wait_watch_page(session, live, failure="未确认看视频任务的起始页面")
+    assert page == "board" and screen is board
+    assert watched == [{"initial": live, "return_to_reward": True, "return_to_watch": True}]
+
+
+def test_soda_listen_resumes_a_live_player_before_leaving(monkeypatch):
+    live = toutiao_page(('说点什么', .20, .92))
+    board = toutiao_page(('听歌赚金币', .30, .40))
+    frames = iter((live, board))
+    watched = []
+    session = SimpleNamespace(capture_in_app=frames.__next__)
+    monkeypatch.setattr(soda, '_soda_live_player', lambda _session: True)
+    monkeypatch.setattr(soda, '_watch_ad', lambda *_args, **kwargs: watched.append(kwargs))
+    monkeypatch.setattr(soda, '_listen_board', lambda screen: screen is board)
+    monkeypatch.setattr(soda, '_pending_listen_tiers', lambda _screen: [])
+    monkeypatch.setattr(soda, '_scroll_listen_tiers', lambda *_args, **_kwargs: (board, False))
+    monkeypatch.setattr(soda, '_ensure_fortune', lambda *_args, **_kwargs: pytest.fail('直播间未结算就回福利'))
+    assert soda._task_listen(session) == '没有识别到「待领取」听歌档位'
+    assert watched == [{'initial': live, 'return_to_reward': True}]
 
 
 def test_soda_listen_settles_a_stuck_ad_before_opening_welfare(monkeypatch):
@@ -1707,6 +2124,44 @@ def test_soda_ad_does_not_switch_to_shop_after_continuation(monkeypatch):
     with pytest.raises(soda.UnconfirmedAd, match='续看后未确认'):
         soda._wait_for_coin_ad(app, page, feed=False, budget=15, awaiting_new=True,
                                observe_time=lambda _: None, allow_shop=True)
+
+
+def test_soda_shop_declines_a_small_followup_offer_after_claim(monkeypatch):
+    reward = toutiao_page(('恭喜获取奖励', .5, .40), ('开心收下', .5, .59))
+    offer = toutiao_page(('再看．1秒可获得奖励', .50, .28), ('50金币', .50, .44),
+                         ('继续观看', .50, .53), ('坚持退出', .50, .61))
+    board = soda_split_assets(('1400', .25, .192))
+    frames = iter((offer, board))
+    taps = []
+    app = SimpleNamespace(
+        capture_in_app=lambda: next(frames),
+        check_foreground=lambda: None,
+        adb=SimpleNamespace(key=lambda name: None),
+        tap_line=lambda line, page: taps.append(line.text),
+    )
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda *_: None))
+    monkeypatch.setattr(soda, 'report', lambda *args, **kwargs: None)
+    assert soda._ad_offer(offer).coins == 50
+    assert soda._browse_shop(app, reward, None) == '已收下逛街奖励并返回福利中心'
+    assert taps == ['开心收下', '坚持退出']
+
+
+def test_soda_shop_returns_from_the_product_page_after_claim(monkeypatch):
+    reward = toutiao_page(('恭喜获取奖励', .5, .40), ('开心收下', .5, .59))
+    product = toutiao_page(('HBN官方旗舰店', .29, .04), ('79人观看', .23, .06), ('去观看', .53, .70))
+    board = soda_split_assets(('1400', .25, .192))
+    frames = iter((product, board))
+    keys = []
+    app = SimpleNamespace(
+        capture_in_app=lambda: next(frames),
+        check_foreground=lambda: None,
+        adb=SimpleNamespace(key=keys.append),
+        tap_line=lambda line, page: None,
+    )
+    monkeypatch.setattr(soda, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda *_: None))
+    monkeypatch.setattr(soda, 'report', lambda *args, **kwargs: None)
+    assert soda._browse_shop(app, reward, None) == '已收下逛街奖励并返回福利中心'
+    assert keys == ['KEYCODE_BACK']
 
 
 def test_soda_full_auto_resumes_stalled_last_second_without_reopening_shop(monkeypatch, recorded_countdowns):

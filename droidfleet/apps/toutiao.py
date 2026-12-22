@@ -12,12 +12,13 @@ from io import BytesIO
 from PIL import Image
 
 from droidfleet import earnings, log, ocr, progress, safety, screen_power, tasklist
+from droidfleet.apps.soda_music import _ad_live_icon
 from droidfleet.device import Adb, AdbError, AdbTransportError
 from droidfleet.human import HumanProfile, confirm_stable, read_after_interruption
 
 APP = "toutiao"
 PACKAGE = "com.ss.android.article.news"
-TASKS = {"chest": "开宝箱得金币", "ad": "看广告赚钱", "read": "看头条赚金币",
+TASKS = {"checkin": "签到领金币", "chest": "开宝箱得金币", "ad": "看广告赚钱", "read": "看头条赚金币",
          "reserve": "限时预约领金币", "search": "搜索得金币", "full": "全自动"}
 FULL_AUTO_ORDER = ("chest", "ad", "reserve")
 FULL_AUTO_GAP = 31
@@ -174,6 +175,37 @@ def _checkin_video(screen: Screen) -> Line | None:
         return None
     # 标题是基础签到额，视频按钮是另一档奖励，不能要求两者金额一致。
     return _button(screen, r"看视频领(?:取)?[+]?\d{1,6}金[币市]", (.30, .80), (title.y + .08, .80))
+
+
+def _signin_reward(screen: Screen) -> bool:
+    return any(.26 <= line.x <= .74 and .22 <= line.y <= .42
+               and re.search(r"恭喜获得签到奖励", _text(line)) for line in screen.lines)
+
+
+def _signin_video(screen: Screen) -> Line | None:
+    if not _signin_reward(screen) or _ad_badge(screen)[0] or _offer_title(screen):
+        return None
+    return _button(screen, r"看视频领(?:取)?[+]?\d{0,6}金[币市]", (.25, .75), (.48, .72))
+
+
+def _checkin_row(screen: Screen) -> Line | None:
+    if _task_page(screen) and not _signin_reward(screen) and not _checkin_panel(screen):
+        return _button(screen, r"签到领金[币市]", (.05, .55), (.12, .88))
+    return None
+
+
+def _checkin_entry(screen: Screen) -> Line | None:
+    row = _checkin_row(screen)
+    if row is None:
+        return None
+    return _button(screen, r"去签到", (.70, .97), (max(.14, row.y - .04), min(.82, row.y + .05)))
+
+
+def _checkin_row_done(screen: Screen) -> bool:
+    row = _checkin_row(screen)
+    if row is None:
+        return False
+    return _button(screen, r"明日再来|已签到|已领取", (.70, .97), (row.y - .04, row.y + .05)) is not None
 
 
 def _reserve_popup(screen: Screen) -> Line | None:
@@ -439,8 +471,23 @@ def _ad_region(screen: Screen) -> Screen:
     return Screen(screen.png, screen.width, screen.height, ocr.read_crop(screen, bounds))
 
 
+OFFER_CONTINUE = r"看视频再得[+\d,]*金[币市]"
+
+
+def _offer_continue(screen: Screen) -> Line | None:
+    return _button(screen, OFFER_CONTINUE, (.25, .75), (.48, .72))
+
+
 def _offer_title(screen: Screen) -> Line | None:
-    return _button(screen, r"再看(?:一|1)个视频额外获得", (.28, .72), (.30, .52))
+    if (title := _button(screen, r"再看(?:一|1)个视频额外获得", (.28, .72), (.30, .52))) is not None:
+        return title
+    if _button(screen, "坚持退出", (.32, .68), (.51, .75)) is None:
+        return None
+    if _offer_continue(screen) is None and _button(screen, "领取奖励", (.32, .68), (.51, .75)) is None:
+        return None
+    hits = [line for line in screen.lines if .28 <= line.x <= .72 and .30 <= line.y <= .52
+            and re.search(r"(?:恭喜|喜)?已获得", _text(line))]
+    return hits[0] if len(hits) == 1 else None
 
 
 def _offer_amount(screen: Screen) -> int | None:
@@ -460,13 +507,21 @@ def _offer_amount(screen: Screen) -> int | None:
         bounds = (round(.26 * screen.width), round(top * screen.height),
                   round(.74 * screen.width), round(bottom * screen.height))
         found = amounts(ocr.read_crop(screen, bounds))
-    return found[0] if len(found) == 1 else None
+    shown = found[0] if len(found) == 1 else None
+    button = _offer_continue(screen)
+    quoted = None
+    if button is not None and (match := re.search(r"([0-9]{1,7}|[0-9]{1,3}(?:,[0-9]{3})+)金[币市]", _text(button))):
+        quoted = int(match[1].replace(",", ""))
+    # 大号金额可能是刚领到的金币，续看报价以按钮上的这一次为准。
+    return quoted if quoted is not None else shown
 
 
 def _offer_action(screen: Screen, amount: int) -> Line | None:
     if _offer_amount(screen) != amount:
         return None
-    return _button(screen, "领取奖励" if amount >= 100 else "坚持退出", (.32, .68), (.51, .75))
+    if amount < 100:
+        return _button(screen, "坚持退出", (.32, .68), (.51, .75))
+    return _button(screen, "领取奖励", (.32, .68), (.51, .75)) or _offer_continue(screen)
 
 
 def _ad_receipt(screen: Screen) -> bool:
@@ -700,12 +755,33 @@ def _article_targets(screen: Screen, rules) -> list[Line]:
     return found
 
 
+def _live_reward_card(screen: Screen) -> bool:
+    texts = [_text(line) for line in screen.lines]
+    return any("直播间观看时长计入奖励" in text for text in texts) or (
+        any("点击进入直播间" in text for text in texts) and any(text == "进入直播" for text in texts))
+
+
+def _resume_watch(screen: Screen) -> Line | None:
+    if not any(re.search(r"再看\d+秒可领奖励", _text(line)) for line in screen.lines):
+        return None
+    return _button(screen, "继续观看", (.32, .68), (.45, .62))
+
+
+def _visual_ad_close(screen: Screen) -> Line | None:
+    icon = _ad_live_icon(screen)
+    if icon is None:
+        return None
+    width = max(icon.w, 24 / screen.width)
+    height = max(icon.h, 24 / screen.height)
+    return Line("关闭广告", icon.x, icon.y, width, height)
+
+
 def _ad_close(screen: Screen) -> Line | None:
     badge, seconds = _ad_badge(screen)
     if badge is None or seconds is not None:
         return None
     text = _text(badge)
-    if re.fullmatch(rf"领取成功{AD_CLOSE_GLYPH}", text):
+    if re.fullmatch(rf"领取成功(?:{AD_CLOSE_GLYPH}|[^\d秒]{{1,3}})", text):
         width = min(badge.w / len(text), badge.h * screen.height / screen.width)
         return Line("关闭广告", badge.max_x - width / 2, badge.y, width, badge.h)
     if text == "领取成功":
@@ -725,6 +801,22 @@ class Toutiao:
     def say(self, message: str, **kwargs):
         progress.emit(progress.APP_TOUTIAO, self.task, message, **kwargs)
 
+    def _in_live(self) -> bool:
+        try:
+            foreground = self.adb.foreground()
+        except (AdbError, AttributeError, OSError, subprocess.SubprocessError):
+            return False
+        return foreground.partition("/")[0] == PACKAGE and (
+            "LivePlayer" in foreground or "live.plugin" in foreground)
+
+    def _in_ad(self) -> bool:
+        try:
+            foreground = self.adb.foreground()
+        except (AdbError, AttributeError, OSError, subprocess.SubprocessError):
+            return False
+        return foreground.partition("/")[0] == PACKAGE and (
+            self._in_live() or "excitingvideo" in foreground.lower())
+
     def _capture(self, package: str = PACKAGE) -> Screen:
         def read() -> Screen:
             foreground = self.adb.foreground()
@@ -733,6 +825,11 @@ class Toutiao:
             return ocr.capture(self.adb)
 
         return read_after_interruption(self.profile, read, (AdbTransportError, ocr.OcrError, subprocess.TimeoutExpired))
+
+    def _same_video_button(self, first: tuple[float, ...], second: tuple[float, ...]) -> bool:
+        """看视频按钮的文字宽度会变，只要求中心位置稳定。"""
+        return (abs((first[0] + first[2]) / 2 - (second[0] + second[2]) / 2) <= 12
+                and abs((first[1] + first[3]) / 2 - (second[1] + second[3]) / 2) <= 8)
 
     def _tap(self, screen: Screen, locate: Locator, *, package: str = PACKAGE) -> None:
         target = locate(screen)
@@ -749,8 +846,10 @@ class Toutiao:
                     line.max_x * fresh.width, line.max_y * fresh.height)
 
         time.sleep(self.profile.pre_tap(quick=True))
+        matches = (self._same_video_button if locate in (_chest_video, _signin_video)
+                   else self.profile.same_bounds)
         fresh = confirm_stable(self.profile, screen, lambda: self._capture(package), locate_bounds,
-                               matches=self.profile.same_bounds)
+                               matches=matches)
         bounds = locate_bounds(fresh) if fresh is not None else None
         if self.adb.foreground().partition("/")[0] != package:
             raise TaskError("目标应用已离开前台，保留当前画面")
@@ -954,12 +1053,40 @@ class Toutiao:
                       awaiting_timer: bool, check: _AdBoardCheck | None, initial: Screen | None) -> Screen | None:
         """每段独立计时。仅在已点击续看时返回 None，下一段先等新倒计时。"""
         deadline = time.monotonic() + 130
-        receipt_seen = backed = declined = collected = False
+        receipt_seen = backed = declined = collected = live_backed = False
+        live_misses = 0
+        ad_seen = initial is not None and (
+            _ad_badge(initial)[0] is not None or _live_reward_card(initial) or _visual_ad_close(initial) is not None)
         with progress.ad_countdown(progress.APP_TOUTIAO, self.task, 130) as observe:
             while time.monotonic() < deadline:
                 screen, initial = initial or read(), None
                 if self.task == CHECKIN_LABEL and _checkin_done(screen):
                     return screen
+                if self._in_live():
+                    ad_seen = True
+                    self.say("广告进入直播间，关闭直播")
+                    if _ad_live_icon(screen) is not None:
+                        live_misses = 0
+                        try:
+                            self._tap(screen, _ad_live_icon)
+                        except UnstableTarget:
+                            self.say("直播关闭键位置暂未确认，重新检查")
+                    else:
+                        live_misses += 1
+                        if live_misses >= 4 and not live_backed:
+                            if self.adb.foreground().partition("/")[0] != PACKAGE:
+                                raise TaskError("目标应用已离开前台，保留当前画面")
+                            self.say("直播间关闭键未确认，按返回键")
+                            self.adb.key("KEYCODE_BACK")
+                            live_backed = True
+                    awaiting_timer = False
+                    time.sleep(self.profile.poll_delay())
+                    continue
+                if _resume_watch(screen) is not None:
+                    self.say("广告还没看完，继续观看")
+                    self._try_ad_action(screen, _resume_watch)
+                    time.sleep(self.profile.poll_delay())
+                    continue
                 badge, seconds = _ad_badge(screen)
                 offer, receipt = _offer_title(screen), _ad_receipt(screen)
                 region = screen
@@ -974,6 +1101,7 @@ class Toutiao:
                         return screen
                 if seconds is not None:
                     awaiting_timer = False
+                    ad_seen = True
                     observe(seconds)
                 elif awaiting_timer:
                     # 旧弹窗及其背后的「领取成功」可能仍在屏幕上，不能重复操作。
@@ -992,14 +1120,20 @@ class Toutiao:
                 elif badge is not None:
                     if not receipt_seen:
                         receipt_seen = True
+                        ad_seen = True
                         self.say("广告倒计时结束，已识别领取成功")
                         self._close_ad(screen, region)
-                    elif not backed:
+                    elif not backed and offer is None:
                         if self.adb.foreground().partition("/")[0] != PACKAGE:
                             raise TaskError("目标应用已离开前台，保留当前画面")
                         self.say("结算页仍显示领取成功，按返回键回到任务页")
                         self.adb.key("KEYCODE_BACK")
                         backed = True
+                elif _live_reward_card(screen) and _visual_ad_close(screen) is not None:
+                    if not receipt_seen:
+                        receipt_seen = True
+                        self.say("广告结束，已确认关闭键")
+                    self._try_ad_action(screen, _visual_ad_close)
                 elif receipt_seen and finished(screen):
                     return screen
                 time.sleep(self.profile.poll_delay())
@@ -1050,23 +1184,31 @@ class Toutiao:
             page = self.watch_ad(done=lambda frame: not _checkin_title(frame)
                                  and (_task_page(frame) or _feed_page(frame)))
             return self._finish_checkin(page), "complete"
+        if key == "checkin":
+            return self._run_checkin(page)
         if key == "chest":
-            chest, cooling = _chest_state(page)
-            for _ in range(2):
-                if chest is not None or cooling:
-                    break
-                time.sleep(self.profile.poll_delay())
-                page = self.read()
+            if _chest_video(page) is None:
                 chest, cooling = _chest_state(page)
-            if chest is None:
-                if cooling:
-                    self.say("宝箱冷却中")
-                    return page, "skipped"
-                raise TaskError("未确认可开的宝箱")
-            self._tap(page, _chest_entry)
-            reward = self.wait_for(lambda screen: _chest_video(screen) is not None,
-                                   "未确认宝箱奖励的看视频按钮")
-            self._tap(reward, _chest_video)
+                for _ in range(2):
+                    if chest is not None or cooling:
+                        break
+                    time.sleep(self.profile.poll_delay())
+                    page = self.read()
+                    chest, cooling = _chest_state(page)
+                if chest is None:
+                    if cooling:
+                        self.say("宝箱冷却中")
+                        return page, "skipped"
+                    raise TaskError("未确认可开的宝箱")
+                self._tap(page, _chest_entry)
+                page = self.wait_for(lambda screen: _chest_video(screen) is not None,
+                                     "未确认宝箱奖励的看视频按钮")
+            try:
+                self._tap(page, _chest_video)
+            except UnstableTarget:
+                page = self.wait_for(lambda screen: _chest_video(screen) is not None,
+                                     "未确认宝箱奖励的看视频按钮")
+                self._tap(page, _chest_video)
         elif key == "read":
             return self._run_read(page)
         elif key == "reserve":
@@ -1401,6 +1543,70 @@ class Toutiao:
             return page, "unconfirmed"
         return page, "complete"
 
+    def _find_checkin(self, screen: Screen) -> Screen | None:
+        previous: tasklist.Fingerprint = {}
+        stationary = 0
+        saw = False
+        for attempt in range(13):
+            if not _task_page(screen):
+                raise TaskError("查找签到任务时已离开赚钱任务页，保留当前画面")
+            if _checkin_entry(screen) is not None or _checkin_row_done(screen):
+                return screen
+            saw = saw or _checkin_row(screen) is not None
+            current = tasklist.fingerprint((line.text, line.x, line.y) for line in screen.lines)
+            stationary = stationary + 1 if tasklist.same_position(previous, current) else 0
+            if stationary >= 2:
+                footer = _button(screen, TASK_LIST_FOOTER, (.24, .76), (.58, .90))
+                if not saw and footer is not None:
+                    return None
+                break
+            previous = current
+            if attempt < 12:
+                anchor = _checkin_row(screen)
+                self._scroll(screen, down=anchor is None or anchor.y >= .18, distance=(.17, .23))
+                screen = self.read()
+        if saw:
+            raise TaskError("已识别签到领金币，未能核对「去签到」或「明日再来」")
+        raise TaskError("未确认签到任务列表已扫描到底，保留当前画面")
+
+    def _run_checkin(self, page: Screen) -> tuple[Screen, str]:
+        if _signin_video(page) is None and not self._in_ad():
+            found = self._find_checkin(page)
+            if found is None:
+                self.say("本轮未显示签到领金币，跳过")
+                return page, "skipped"
+            page = found
+            if _checkin_row_done(page):
+                self.say("今日已签到")
+                return page, "skipped"
+            if _checkin_entry(page) is None:
+                raise TaskError("未确认签到领金币的「去签到」按钮")
+            self._tap(page, _checkin_entry)
+            page = self.wait_for(lambda frame: _signin_video(frame) is not None or _checkin_row_done(frame),
+                                 "点击去签到后未确认看视频按钮", timeout=8)
+            if _signin_video(page) is None:
+                return page, "complete" if _checkin_row_done(page) else "unconfirmed"
+        for _ in range(6):
+            if _signin_video(page) is not None:
+                try:
+                    self._tap(page, _signin_video)
+                except UnstableTarget:
+                    page = self.wait_for(lambda frame: _signin_video(frame) is not None,
+                                         "未确认签到的看视频按钮")
+                    self._tap(page, _signin_video)
+            page = self.watch_ad(done=lambda frame: _signin_video(frame) is not None or (
+                _task_page(frame) and not _signin_reward(frame) and _offer_title(frame) is None))
+            if _signin_video(page) is None:
+                break
+        if _task_page(page) and not _signin_reward(page):
+            found = self._find_checkin(page)
+            if found is not None and _checkin_row_done(found):
+                return found, "complete"
+            if found is not None and _checkin_entry(found) is not None:
+                return found, "unconfirmed"
+            return page, "complete"
+        raise TaskError("签到看视频后未确认回到赚钱任务页，保留当前画面")
+
     def _find_search(self, screen: Screen) -> Screen:
         previous: tasklist.Fingerprint = {}
         stationary = 0
@@ -1630,14 +1836,16 @@ class Toutiao:
             screen_power.prepare_task(lambda cmd: self.adb.run("shell", cmd, timeout=10), self.say)
             self.open()
             page = self.read()
-            if _ad_badge(page)[0] or _offer_title(page) or _ad_receipt(page):
+            if (_ad_badge(page)[0] or _offer_title(page) or _ad_receipt(page) or self._in_ad()
+                    or _live_reward_card(page)):
                 self.say("先处理上次未结束的广告")
                 self.watch_ad(initial=page)
                 progress.wait(progress.APP_TOUTIAO, self.task, "等待下一项任务", FULL_AUTO_GAP)
                 continue
-            if not (_checkin_panel(page) or _reserve_popup(page) or _reserve_page(page)):
+            if not (_chest_video(page) is not None or _checkin_panel(page) or _reserve_popup(page)
+                    or _reserve_page(page)):
                 page = self._reach_task_page(page)
-                if not (_checkin_panel(page) or _reserve_popup(page)):
+                if not (_checkin_panel(page) or _reserve_popup(page) or _chest_video(page) is not None):
                     page = self.top(page)
             before = _coins(page)
             today = date.today()
@@ -1650,6 +1858,9 @@ class Toutiao:
                 if signed_on == today:
                     raise TaskError("签到已完成，仍显示签到弹窗，保留当前画面")
                 key = "check-in"
+            elif _chest_video(page) is not None:
+                self.say("宝箱奖励还在，先看视频再领")
+                key = "chest"
             elif _reserve_popup(page) or _reserve_page(page):
                 if reserved_on == today and not _reserve_done_text(page):
                     raise TaskError("已确认今日预约，不重复领取或预约，保留当前画面")
@@ -1729,13 +1940,19 @@ def main(argv: Sequence[str]) -> int:
         page = runner.read()
         badge, seconds = _ad_badge(page)
         pending_offer = _offer_title(page) is not None and badge is not None and seconds is None
-        if args.task in {"chest", "ad"} and (_ad_receipt(page) or pending_offer):
+        if args.task in {"chest", "ad", "checkin"} and (
+                _ad_receipt(page) or pending_offer or runner._in_ad() or _live_reward_card(page)):
             runner.say("继续处理上次广告留下的奖励弹窗")
             earning = earnings.start(APP, runner.task, None, task_key=args.task, serial=adb.serial)
             page = runner.watch_ad()
-            status = "complete"
+            if args.task == "checkin":
+                page, status = runner.run("checkin", page)
+            else:
+                status = "complete"
         else:
-            if not (args.task == "reserve" and (_reserve_page(page) or _reserve_popup(page))):
+            if (not (args.task == "reserve" and (_reserve_page(page) or _reserve_popup(page)))
+                    and not (args.task == "chest" and _chest_video(page) is not None)
+                    and not (args.task == "checkin" and _signin_video(page) is not None)):
                 page = runner.top(page)
             earning = earnings.start(APP, runner.task, _coins(page), task_key=args.task, serial=adb.serial)
             page, status = runner.run(args.task, page)

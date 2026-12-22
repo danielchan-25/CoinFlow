@@ -106,6 +106,10 @@ class UnconfirmedAd(UnresolvedScreen):
     """广告尚未核实，保留当前页面供人工检查。"""
 
 
+class UnknownWatchPage(UnconfirmedAd):
+    """看视频时当前画面没有读成视频、奖励或任务页。"""
+
+
 class AdNotStarted(UnconfirmedAd):
     """启动等待结束，未见广告且已回到福利页。"""
 
@@ -1220,7 +1224,8 @@ def _exit_control(screen: Screen) -> Line | None:
 
 
 AD_CLOSE_MARKS = ("×", "x", "X", "✕")
-AD_END_BADGE_RE = re.compile(r"(?:反馈[|:]?)?(?:继续观看|(?:已)?(?:获得|领取)奖励)[×xX✕]?")
+AD_END_BADGE_RE = re.compile(
+    r"(?:反馈.{0,4})?(?:继?续观看|(?:已)?(?:获得|领取)奖励)[×xX✕]?")
 
 
 def _ad_end_badge(lines: Sequence[Line]) -> Line | None:
@@ -1262,6 +1267,20 @@ def _ensure_fortune(session_obj: Session, *, max_backs: int = 4, settle_pending:
     """
     for attempt in range(max_backs + 1):
         screen = session_obj.capture_in_app()
+        offer = _ad_offer(screen)
+        target = _ad_offer_target(offer)
+        if target is not None:
+            if not settle_pending:
+                return False
+            if offer.coins >= MIN_AD_OFFER_COINS:
+                report("ad.offer", f"续看可得 {offer.coins} 金币，继续观看", offer_coins=offer.coins)
+                _watch_ad(session_obj, initial=screen, budget=120)
+            else:
+                report("ad.offer", f"续看可得 {offer.coins} 金币，低于 {MIN_AD_OFFER_COINS}，选择坚持退出",
+                       offer_coins=offer.coins)
+                session_obj.tap_line(target, screen)
+                time.sleep(1.0)
+            continue
         if _ad_session_screen(screen):
             raise UnconfirmedAd("广告仍待结算，保留当前页面")
         if _reward_task(screen):
@@ -1682,9 +1701,11 @@ AD_OFFER_HINT_RE = re.compile(r"^(?:再)?看(?:[一二两三四五六七八九�
 def _ad_offer(screen: Screen) -> AdOffer | None:
     left, top, right, bottom = AD_OFFER_REGION
     body = [line for line in screen.lines if left <= line.x <= right and top <= line.y <= bottom]
-    headings = [line for line in body if line.y <= 0.47 and (
-        re.match(r"(?:再看(?:[一1-9０-９个条段\s]|$)|额外获得)", line.text.strip())
-        or AD_OFFER_HINT_RE.match(safety.normalize(line.text)))]
+    headings = [line for line in screen.lines
+                if left <= line.x <= right and 0.24 <= line.y <= 0.47 and (
+        re.match(r"(?:再看(?:[一1-9０-９个条段\s．.·]|$)|额外获得)", line.text.strip())
+        or AD_OFFER_HINT_RE.match(safety.normalize(line.text))
+        or (re.match(r"再看", safety.normalize(line.text)) and "奖励" in line.text))]
     resumes = [line for line in body if 0.48 <= line.y <= 0.57
                and line.text.strip() in {"领取奖励", "继续领金币", "继续观看"}]
     exits_found = [line for line in body if 0.56 <= line.y <= 0.66
@@ -1824,6 +1845,77 @@ def _ad_live_close(screen: Screen) -> Line | None:
     return Line("×", (left + right) / 2, hit.y, right - left, hit.h)
 
 
+def _soda_live_player(session_obj: Session) -> bool:
+    """汽水听歌广告会跳进自有直播间，顶栏关闭叉经常读不出文字。"""
+    try:
+        foreground = session_obj.adb.foreground()
+    except (AdbError, AttributeError, OSError, subprocess.SubprocessError):
+        return False
+    return "LivePlayer" in foreground or "live.plugin" in foreground
+
+
+def _ad_live_icon(screen: Screen) -> Line | None:
+    """右上角白叉叠在主播标识上时，按两条对角线核对，不靠固定坐标。"""
+    if not screen.png or screen.width >= screen.height:
+        return None
+    from io import BytesIO
+
+    from PIL import Image
+
+    try:
+        image = Image.open(BytesIO(screen.png)).convert("RGB")
+    except (OSError, ValueError):
+        return None
+    if image.size != (screen.width, screen.height):
+        return None
+    left, right = round(0.88 * screen.width), screen.width - 1
+    top, bottom = round(0.045 * screen.height), round(0.085 * screen.height)
+    pixels = image.load()
+    bright = {
+        (x, y)
+        for y in range(top, bottom)
+        for x in range(left, right)
+        if (color := pixels[x, y]) and max(color) >= 200 and max(color) - min(color) <= 40
+    }
+    seen: set[tuple[int, int]] = set()
+    chosen: tuple[float, float, float, float] | None = None
+    for start in bright:
+        if start in seen:
+            continue
+        stack = [start]
+        seen.add(start)
+        points: list[tuple[int, int]] = []
+        while stack:
+            current = stack.pop()
+            points.append(current)
+            cx, cy = current
+            for nxt in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+                if nxt in bright and nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        xs = [point[0] for point in points]
+        ys = [point[1] for point in points]
+        width, height = max(xs) - min(xs), max(ys) - min(ys)
+        if not (14 <= width <= 40 and 14 <= height <= 40 and abs(width - height) <= 8 and len(points) >= 40):
+            continue
+        falling = rising = on_cross = 0
+        for x, y in points:
+            dx, dy = (x - min(xs)) / width, (y - min(ys)) / height
+            first, second = abs(dx - dy) <= 0.28, abs(dx + dy - 1) <= 0.28
+            falling += first
+            rising += second
+            on_cross += first or second
+        if min(falling, rising) < 0.45 * len(points) or on_cross < 0.90 * len(points):
+            continue
+        center = ((min(xs) + max(xs)) / 2 / screen.width, (min(ys) + max(ys)) / 2 / screen.height,
+                  width / screen.width, height / screen.height)
+        if chosen is None or center[0] > chosen[0]:
+            chosen = center
+    if chosen is None:
+        return None
+    return Line("×", chosen[0], chosen[1], chosen[2], chosen[3])
+
+
 def _ad_session_screen(screen: Screen) -> bool:
     return (_ad_header(screen) or _ad_feed_badge(screen) or _ad_offer(screen) is not None
             or _ad_live_page(screen) or _ad_live_recommendation_exit(screen) is not None
@@ -1856,6 +1948,7 @@ def _wait_for_coin_ad(session_obj: Session, screen: Screen | None, *, feed: bool
     end_card_back_sent = False
     live_close_sent = False
     live_back_sent = False
+    live_icon_seen: tuple[float, float] | None = None
     live_recommendation_exit_sent = False
     exit_sent = False
     claim_sent = False
@@ -2042,7 +2135,11 @@ def _wait_for_coin_ad(session_obj: Session, screen: Screen | None, *, feed: bool
             else:
                 progress.wait_observed_ad(progress.APP_SODA, CURRENT_TASK, remaining, wait)
             continue
-        if timer_seen or initial_live:
+        live_player = (not ad_page and counting is None and offer is None and not reward_popup
+                       and not feed_ready and not on_board and _soda_live_player(session_obj))
+        if live_player:
+            ad_seen = True
+        if timer_seen or initial_live or live_player:
             recommendation_exit = _ad_live_recommendation_exit(current)
             if recommendation_exit is not None:
                 if not live_recommendation_exit_sent:
@@ -2050,15 +2147,21 @@ def _wait_for_coin_ad(session_obj: Session, screen: Screen | None, *, feed: bool
                     live_recommendation_exit_sent = True
                 time.sleep(1.2)
                 continue
-            if not live_back_sent and _ad_live_page(current):
-                live_close = None if live_close_sent else _ad_live_close(current)
+            live_room = _ad_live_page(current) or live_player
+            if not live_back_sent and live_room:
+                live_close = None if live_close_sent else (_ad_live_close(current) or _ad_live_icon(current))
                 if live_close is not None:
-                    session_obj.tap_line(live_close, current)
-                    live_close_sent = True
+                    previous = live_icon_seen
+                    live_icon_seen = (live_close.x, live_close.y)
+                    if previous is not None and abs(previous[0] - live_close.x) < 0.03 and abs(previous[1] - live_close.y) < 0.02:
+                        session_obj.tap_line(live_close, current)
+                        live_close_sent = True
+                        live_icon_seen = None
                 else:
                     session_obj.check_foreground()
                     session_obj.adb.key("KEYCODE_BACK")
                     live_back_sent = True
+                    live_icon_seen = None
                     report("ad.live.back", "已确认在直播间，返回广告结算")
                 time.sleep(1.2)
                 continue
@@ -2581,7 +2684,7 @@ def _flip_resume_screen(screen: Screen) -> bool:
 def _task_listen(session_obj: Session, *, one_tier: bool = False) -> str:
     screen = session_obj.capture_in_app()
     total = 0
-    if (_ad_session_screen(screen) and _reward_task(screen) is None
+    if ((_ad_session_screen(screen) or _soda_live_player(session_obj)) and _reward_task(screen) is None
             and not _cumulative_reward(screen)):
         report("listen.ad.resume", "听歌广告尚未结算，先关闭当前广告")
         _watch_ad(session_obj, initial=screen, return_to_reward=True)
@@ -2798,6 +2901,13 @@ def _shop_frame(screen: Screen, *, resuming: bool = False) -> ShopFrame | None:
     return None
 
 
+def _shop_product_page(screen: Screen) -> bool:
+    """领奖后倒计时消失，商品或直播页仍留在逛街容器里。"""
+    if _ad_returned_to_board(screen) or _ad_session_screen(screen):
+        return False
+    return ocr.find(screen, r"人观看|去观看|官方旗舰店|来自[抖斗]音") is not None
+
+
 def _shop_resume_screen(screen: Screen) -> bool:
     if _ad_session_screen(screen) or _reward_task(screen) is not None:
         return False
@@ -2853,7 +2963,6 @@ def _browse_shop(session_obj: Session, screen: Screen, shop: ShopFrame | None) -
     last_swiped_content = None
     last_seconds: int | None = None
     last_change = _task_time(session_obj)
-    last_browsed_screen = None
     last_seen = None
     with progress.ad_countdown(progress.APP_SODA, CURRENT_TASK, 150) as observe:
         while _task_time(session_obj) < deadline:
@@ -2879,7 +2988,6 @@ def _browse_shop(session_obj: Session, screen: Screen, shop: ShopFrame | None) -
                                     and _ad_feed_state(screen) is None and _ad_offer(screen) is None
                                     and not _ad_returned_to_board(screen))
             if badge_visible:
-                last_browsed_screen = screen
                 if last_seen is None:
                     last_change = now
                 last_seen = now
@@ -2923,32 +3031,46 @@ def _browse_shop(session_obj: Session, screen: Screen, shop: ShopFrame | None) -
         else:
             raise UnconfirmedAd("等待逛街奖励超时，保留当前页面")
 
-    for _ in range(4):
+    unknown = 0
+    for _ in range(6):
         screen = session_obj.capture_in_app()
         if _ad_returned_to_board(screen):
             return "已收下逛街奖励并返回福利中心"
-        if not ocr.find(screen, SHOP_REWARD_RE):
-            break
-        time.sleep(0.6)
-    else:
-        raise UnconfirmedAd("尚未确认已收下逛街奖励，保留当前弹窗")
-    content = _shop_content(screen)
-    shop = _shop_frame(screen)
-    if shop is not None and shop.daily_done:
-        _mark_shop_daily_done(session_obj)
-    if shop is None and not (
-            content and last_browsed_screen is not None and content == _shop_content(last_browsed_screen)):
-        raise UnconfirmedAd("已提交逛街奖励，当前页面未确认")
-    session_obj.check_foreground()
-    back = _exit_control(screen)
-    if back is None:
-        session_obj.adb.key("KEYCODE_BACK")
-    else:
-        session_obj.tap_line(back, screen)
-    for _ in range(4):
-        if _ad_returned_to_board(session_obj.capture_in_app()):
-            return "已收下逛街奖励并返回福利中心"
-        time.sleep(0.6)
+        if ocr.find(screen, SHOP_REWARD_RE):
+            unknown = 0
+            time.sleep(0.6)
+            continue
+        offer = _ad_offer(screen)
+        target = _ad_offer_target(offer)
+        if target is not None:
+            unknown = 0
+            if offer.coins >= MIN_AD_OFFER_COINS:
+                report("shop.offer", f"续看可得 {offer.coins} 金币，继续观看", offer_coins=offer.coins)
+                _watch_ad(session_obj, initial=screen, budget=120)
+            else:
+                report("shop.offer", f"续看可得 {offer.coins} 金币，低于 {MIN_AD_OFFER_COINS}，选择坚持退出",
+                       offer_coins=offer.coins)
+                session_obj.tap_line(target, screen)
+                time.sleep(0.8)
+            continue
+        shop = _shop_frame(screen)
+        if shop is not None and shop.daily_done:
+            _mark_shop_daily_done(session_obj)
+        if shop is None and not _shop_product_page(screen):
+            unknown += 1
+            if unknown >= 3:
+                raise UnconfirmedAd("已提交逛街奖励，当前页面未确认")
+            time.sleep(0.5)
+            continue
+        unknown = 0
+        session_obj.check_foreground()
+        back = _exit_control(screen)
+        if back is None:
+            report("shop.back", "奖励弹窗已关闭，返回福利中心")
+            session_obj.adb.key("KEYCODE_BACK")
+        else:
+            session_obj.tap_line(back, screen)
+        time.sleep(0.7)
     raise UnconfirmedAd("已提交逛街奖励，未确认返回福利中心")
 
 
@@ -3026,6 +3148,11 @@ def _wait_watch_page(session_obj: Session, screen: Screen, *,
                      failure: str,
                      accept: Callable[[str, Screen], bool] | None = None) -> tuple[str, Screen]:
     for attempt in range(5):
+        if _soda_live_player(session_obj) and _ad_live_icon(screen) is not None:
+            report("watch.live", "看视频广告停在直播间，先关闭直播")
+            _watch_ad(session_obj, initial=screen, return_to_reward=True, return_to_watch=True)
+            screen = session_obj.capture_in_app()
+            continue
         page = _watch_page(screen)
         if page is not None and (accept is None or accept(page, screen)):
             return page, screen
@@ -3034,7 +3161,23 @@ def _wait_watch_page(session_obj: Session, screen: Screen, *,
         if attempt < 4:
             time.sleep(0.7)
             screen = session_obj.capture_in_app()
-    raise UnconfirmedAd(f"{failure}，保留当前页面")
+    message = f"{failure}，保留当前页面"
+    if _watch_page(screen) is None:
+        raise UnknownWatchPage(message)
+    raise UnconfirmedAd(message)
+
+
+def _back_to_watch_page(session_obj: Session, failure: str) -> tuple[str, Screen]:
+    """画面没有读到时返回一次，再确认任务页、视频或奖励。"""
+    report("watch.page.back", "当前页面未确认，返回任务页")
+    session_obj.check_foreground()
+    session_obj.adb.key("KEYCODE_BACK")
+    time.sleep(0.8)
+    return _wait_watch_page(
+        session_obj, session_obj.capture_in_app(),
+        accept=lambda state, _screen: state in {"board", "feed", "reward"},
+        failure=failure,
+    )
 
 
 def _watch_clip_labels(screen: Screen) -> set[str]:
@@ -3137,12 +3280,16 @@ def _watch_claim_changed(before: FortuneRow, target: Line, current: Screen) -> b
 
 def _task_watch(session_obj: Session, *, initial: Screen | None = None, one_tier: bool = False) -> str:
     screen = initial if initial is not None else session_obj.capture_in_app()
-    page, screen = _wait_watch_page(session_obj, screen, failure="未确认看视频任务的起始页面")
+    try:
+        page, screen = _wait_watch_page(session_obj, screen, failure="未确认看视频任务的起始页面")
+    except UnknownWatchPage:
+        page, screen = _back_to_watch_page(session_obj, "返回后仍未确认视频、奖励或任务页")
     total = 0
     checkpoints_without_progress = 0
     remaining = None
     viewing = False
     claim_pending = False
+    entry_returns = 0
 
     while True:
         if page == "reward":
@@ -3208,10 +3355,22 @@ def _task_watch(session_obj: Session, *, initial: Screen | None = None, one_tier
                    remaining_videos=next_remaining)
         remaining = next_remaining
         session_obj.tap_line(row.button, screen)
-        page, screen = _wait_watch_page(session_obj, session_obj.capture_in_app(),
-                                        accept=lambda state, _screen: state != "board",
-                                        failure="点击去完成后未确认进入视频页或出现奖励")
-        viewing = True
+        try:
+            page, screen = _wait_watch_page(session_obj, session_obj.capture_in_app(),
+                                            accept=lambda state, _screen: state != "board",
+                                            failure="点击去完成后未确认进入视频页或出现奖励")
+        except UnknownWatchPage:
+            page, screen = _back_to_watch_page(session_obj, "返回后仍未确认视频或任务页")
+            if page == "board":
+                entry_returns += 1
+                if entry_returns >= 2:
+                    raise UnconfirmedAd("点击去完成后未确认进入视频页或出现奖励，保留当前页面")
+                report("watch.entry.back", "已返回任务页，继续核对看视频")
+                viewing = False
+                continue
+        else:
+            entry_returns = 0
+        viewing = page != "board"
 
 
 def _flip_board_count(screen: Screen) -> int | None:
@@ -3560,7 +3719,9 @@ def auto_run(session_obj: Session, key: str, *, new_round: bool = False,
                     # 先将未结算的弹窗交给对应任务，避免返回福利页时误关。
                     if item == "listen" and _listen_resume_screen(current):
                         top = current
-                    elif item == "watch" and _reward_task(current) == "watch":
+                    elif item == "watch" and (_reward_task(current) == "watch"
+                                               or _watch_reward_screen(current)
+                                               or (_soda_live_player(session_obj) and _ad_live_icon(current) is not None)):
                         top = current
                     elif item == "shop" and _shop_resume_screen(current):
                         top = current

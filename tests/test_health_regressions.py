@@ -60,7 +60,8 @@ def test_toutiao_console_buttons_dispatch_distinct_tasks():
     console = SimpleNamespace(run_cmd=lambda argv, title, **kwargs: commands.append((argv, title)))
     for task in gui.TOUTIAO_TASKS:
         gui.App._select_task(console, 'toutiao', '今日头条', task)
-    assert commands == [(('toutiao_rewards.py', '--task', 'chest'), '今日头条·开宝箱得金币'),
+    assert commands == [(('toutiao_rewards.py', '--task', 'checkin'), '今日头条·签到领金币'),
+                        (('toutiao_rewards.py', '--task', 'chest'), '今日头条·开宝箱得金币'),
                         (('toutiao_rewards.py', '--task', 'ad'), '今日头条·看广告赚钱'),
                         (('toutiao_rewards.py', '--task', 'read'), '今日头条·看头条赚金币'),
                         (('toutiao_rewards.py', '--task', 'reserve'), '今日头条·限时预约领金币'),
